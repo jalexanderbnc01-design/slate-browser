@@ -1,0 +1,32 @@
+# Dependencies and generated bundles
+node_modules/
+dist/
+build/
+coverage/
+.vite/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Browser state and local data
+BrowserProfile/
+browser-data/
+browser-screenshots/
+playwright-report/
+test-results/
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

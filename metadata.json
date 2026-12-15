@@ -1,0 +1,6 @@
+{
+  "name": "SLATE BROWSER",
+  "description": "AI-powered web browser with autonomous DOM interaction, safety permission layers, page reader, and multi-mode web workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
