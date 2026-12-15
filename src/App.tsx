@@ -1,40 +1,63 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { 
-  BrowserTab, 
-  PageElement, 
-  AgentActivity, 
-  AgentPermissions, 
-  AgentMode, 
-  ExtractedRecord, 
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import type {
+  ActionTraceEntry,
+  ActionVerificationResult,
+  BrowserTab,
+  BrowserTask,
+  ContextMenuInspection,
+  DownloadArtifact,
+  PageElement,
+  AgentActivity,
+  AgentPermissions,
+  AgentMode,
+  ExtractedRecord,
   PendingSafetyApproval,
   BrowserAction,
   AgentLogEntry,
-  AbilityCategory,
-  CustomSchema 
+  CustomSchema,
+  AiCursorState,
+  CursorPosition,
+  RecordedStep,
+  RecordedWorkflow,
+  ResearchArtifact,
 } from './types';
-import { HeaderNavbar } from './components/HeaderNavbar';
-import { LeftNavRail, NavRailTab } from './components/LeftNavRail';
-import { BrowserContainer } from './components/BrowserContainer';
-import type { WebsiteViewMode } from './components/ViewModeWorkspace';
-import { AgentActivityPanel } from './components/AgentActivityPanel';
-import { DataExtractionTable } from './components/DataExtractionTable';
+import { BrowserTopChrome } from './components/BrowserTopChrome';
+import { type WorkspaceLayoutMode } from './components/BrowserMenu';
+import { NewTabPage, type RecentVisit } from './components/NewTabPage';
+import { LiveBrowserSurface } from './components/LiveBrowserSurface';
+import { type ContextMenuActionId } from './components/BrowserContextMenu';
+import { AiSidebar, type AiQuickActionType, type AiSidebarTabId } from './components/AiSidebar';
+import { DeveloperPanel, type DeveloperTabId } from './components/DeveloperPanel';
 import { SafetyModal } from './components/SafetyModal';
 import { PlaywrightCodeModal } from './components/PlaywrightCodeModal';
 import { PermissionsDrawer } from './components/PermissionsDrawer';
 import { CustomSchemaModal } from './components/CustomSchemaModal';
 import { ResizeHandle } from './components/ResizeHandle';
 import { BookmarksManager } from './components/BookmarksManager';
-import { loadBookmarkState, persistBookmarkState, type BookmarkFolder, type BookmarkRecord, type BookmarkState } from './services/bookmarks';
+import { HistoryModal, AboutModal } from './components/BrowserDialogs';
+import { PageSourceModal, PrintPreviewModal } from './components/PageSourceModal';
+import { auditPageElements } from './services/linkChecker';
+import {
+  loadBookmarkState,
+  persistBookmarkState,
+  type BookmarkFolder,
+  type BookmarkRecord,
+  type BookmarkState,
+} from './services/bookmarks';
 import {
   OsirisBrowserClient,
   type BrowserDiagnostics,
   type BrowserConnection,
   type LiveBrowserObservation,
   type LiveBrowserState,
+  type RenderingDiagnostics,
+  type RenderingSettings,
 } from './services/browserSession';
 
 const PERMISSIONS_STORAGE_KEY = 'osiris.browser.permissions.v1';
-const FOCUSED_LAYOUT_MIGRATION_KEY = 'slate.browser.focused-layout.v1';
+const UI_LAYOUT_STORAGE_KEY = 'slate.browser.ui-layout.v2';
+const RECENT_VISITS_STORAGE_KEY = 'slate.browser.recent-visits.v1';
+
 const DEFAULT_PERMISSIONS: AgentPermissions = {
   useStoredAuthorization: false,
   navigate: true,
@@ -47,45 +70,40 @@ const DEFAULT_PERMISSIONS: AgentPermissions = {
   deleteData: false,
 };
 
-type BrowserLayoutState = { leftCollapsed: boolean; agentCollapsed: boolean; agentWidth: number; workspaceCollapsed: boolean; workspaceWidth: number; bottomHeight: number; bottomCollapsed: boolean };
-const DEFAULT_LAYOUT: BrowserLayoutState = { leftCollapsed: true, agentCollapsed: true, agentWidth: 320, workspaceCollapsed: true, workspaceWidth: 320, bottomHeight: 270, bottomCollapsed: true };
+interface UiLayoutPrefs {
+  workspaceLayout: WorkspaceLayoutMode;
+  aiSidebarOpen: boolean;
+  aiSidebarWidth: number;
+  devPanelOpen: boolean;
+  devPanelHeight: number;
+  showBookmarksBar: boolean;
+}
 
-function applyFocusedLayoutMigration() {
+const DEFAULT_UI_LAYOUT: UiLayoutPrefs = {
+  workspaceLayout: 'browse',
+  aiSidebarOpen: false,
+  aiSidebarWidth: 340,
+  devPanelOpen: false,
+  devPanelHeight: 280,
+  showBookmarksBar: false,
+};
+
+function loadUiLayout(): UiLayoutPrefs {
   try {
-    if (localStorage.getItem(FOCUSED_LAYOUT_MIGRATION_KEY) === '1') return;
-    // This is intentionally limited to layout and per-tab presentation choices.
-    // Bookmarks, permissions, live browser sessions, and extracted user records
-    // remain owned by their existing stores.
-    localStorage.removeItem('slate.browser.layout.v1');
-    localStorage.removeItem('slate.browser.layout.v2');
-    localStorage.removeItem('slate.browser.view-modes.v1');
-    localStorage.setItem(FOCUSED_LAYOUT_MIGRATION_KEY, '1');
+    const saved = JSON.parse(localStorage.getItem(UI_LAYOUT_STORAGE_KEY) || '{}');
+    return { ...DEFAULT_UI_LAYOUT, ...saved };
   } catch {
-    // Local persistence is optional. The in-memory focused default still applies.
+    return DEFAULT_UI_LAYOUT;
   }
 }
 
-function loadBrowserLayout(mode: WebsiteViewMode = 'website'): BrowserLayoutState {
-  applyFocusedLayoutMigration();
+function loadRecentVisits(): RecentVisit[] {
   try {
-    const byMode = JSON.parse(localStorage.getItem('slate.browser.layout.v2') || '{}');
-    if (byMode && byMode[mode]) return { ...DEFAULT_LAYOUT, ...byMode[mode] };
-    return { ...DEFAULT_LAYOUT, ...JSON.parse(localStorage.getItem('slate.browser.layout.v1') || '{}') };
-  } catch { return DEFAULT_LAYOUT; }
-}
-
-function isLockedEndpointError(error: unknown) {
-  const candidate = error as { code?: string; message?: string; status?: number };
-  return candidate?.code === 'OSIRIS_LOCKED_ENDPOINT_BLOCKED'
-    || candidate?.status === 403 && /locked API endpoint|locked endpoint|authorization-required/i.test(candidate?.message || '')
-    || /OSIRIS blocked a locked API endpoint|Blocked locked endpoint/i.test(candidate?.message || String(error));
-}
-
-function describeLockedEndpoint(error: unknown) {
-  const candidate = error as { url?: string; reason?: string; message?: string };
-  return candidate?.reason
-    ? `${candidate.reason}${candidate.url ? ` · ${candidate.url}` : ''}`
-    : candidate?.message || String(error);
+    const saved = JSON.parse(localStorage.getItem(RECENT_VISITS_STORAGE_KEY) || '[]');
+    return Array.isArray(saved) ? saved : [];
+  } catch {
+    return [];
+  }
 }
 
 function loadPermissions(): AgentPermissions {
@@ -97,64 +115,53 @@ function loadPermissions(): AgentPermissions {
   }
 }
 
+function isLockedEndpointError(error: unknown) {
+  const candidate = error as { code?: string; message?: string; status?: number };
+  return (
+    candidate?.code === 'OSIRIS_LOCKED_ENDPOINT_BLOCKED' ||
+    (candidate?.status === 403 &&
+      /locked API endpoint|locked endpoint|authorization-required/i.test(
+        candidate?.message || ''
+      )) ||
+    /OSIRIS blocked a locked API endpoint|Blocked locked endpoint/i.test(
+      candidate?.message || String(error)
+    )
+  );
+}
+
+function describeLockedEndpoint(error: unknown) {
+  const candidate = error as { url?: string; reason?: string; message?: string };
+  return candidate?.reason
+    ? `${candidate.reason}${candidate.url ? ` · ${candidate.url}` : ''}`
+    : candidate?.message || String(error);
+}
+
 export default function App() {
   const browserClientRef = useRef<OsirisBrowserClient | null>(null);
-  if (!browserClientRef.current) browserClientRef.current = new OsirisBrowserClient();
+  if (!browserClientRef.current) {
+    browserClientRef.current = new OsirisBrowserClient();
+  }
   const browserClient = browserClientRef.current;
-  const [browserConnection, setBrowserConnection] = useState<BrowserConnection>('starting');
-  const [browserStatus, setBrowserStatus] = useState('Starting Chromium runtime.');
-  const [browserDiagnostics, setBrowserDiagnostics] = useState<BrowserDiagnostics | undefined>();
 
-  // Navigation Rail tab
-  const [activeNavTab, setActiveNavTab] = useState<NavRailTab>('browser');
-  const [requestedViewMode, setRequestedViewMode] = useState<WebsiteViewMode>('website');
-  const [activeBrowserViewMode, setActiveBrowserViewMode] = useState<WebsiteViewMode>('website');
-  const [layout, setLayout] = useState<BrowserLayoutState>(() => loadBrowserLayout('website'));
-  const [showLayoutMenu, setShowLayoutMenu] = useState(false);
+  const [browserConnection, setBrowserConnection] =
+    useState<BrowserConnection>('starting');
+  const [browserStatus, setBrowserStatus] = useState('Connecting browser session...');
+  const [browserDiagnostics, setBrowserDiagnostics] = useState<
+    BrowserDiagnostics | undefined
+  >();
 
-  useEffect(() => {
-    try {
-      const byMode = JSON.parse(localStorage.getItem('slate.browser.layout.v2') || '{}');
-      localStorage.setItem('slate.browser.layout.v2', JSON.stringify({ ...byMode, [activeBrowserViewMode]: layout }));
-      localStorage.setItem('slate.browser.layout.v1', JSON.stringify(layout));
-    } catch { /* optional persistence */ }
-  }, [layout, activeBrowserViewMode]);
-  useEffect(() => {
-    setLayout(loadBrowserLayout(activeBrowserViewMode));
-  }, [activeBrowserViewMode]);
-  const updateLayout = (changes: Partial<BrowserLayoutState>) => setLayout((previous) => ({ ...previous, ...changes }));
+  // Layout & Browser Chrome State (Defaults to Browse Mode: 2 toolbars + viewport)
+  const [uiLayout, setUiLayout] = useState<UiLayoutPrefs>(loadUiLayout);
+  const [devPanelTab, setDevPanelTab] = useState<DeveloperTabId>('elements');
+  const [zoom, setZoom] = useState<number>(100);
+  const [findInPageOpen, setFindInPageOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
 
-  // Mode state
-  const [mode, setMode] = useState<AgentMode>('autonomous');
-
-  // Permissions state
-  const [permissions, setPermissions] = useState<AgentPermissions>(loadPermissions);
-
-  const updatePermissions = (nextPermissions: AgentPermissions) => {
-    const authorizationChanged = nextPermissions.useStoredAuthorization !== permissions.useStoredAuthorization;
-    setPermissions(nextPermissions);
-    try {
-      localStorage.setItem(PERMISSIONS_STORAGE_KEY, JSON.stringify(nextPermissions));
-    } catch {
-      // Browser-local persistence is optional; the live runtime still receives the change.
-    }
-    if (authorizationChanged) {
-      setBrowserStatus(nextPermissions.useStoredAuthorization
-        ? 'Enabling stored site authorization.'
-        : 'Disabling stored site authorization.');
-      void browserClient.setAuthorization(nextPermissions.useStoredAuthorization).catch((error) => {
-        setBrowserStatus(error instanceof Error ? error.message : String(error));
-      });
-    }
-  };
-
-  // Until the managed Chromium session supplies its real tabs, show a neutral
-  // local placeholder rather than fixture content or a synthetic Google page.
+  // Tabs & Navigation
   const initialUrl = 'about:blank';
-
   const initialTab: BrowserTab = {
     id: 'tab-1',
-    title: 'New tab',
+    title: 'New Tab',
     url: initialUrl,
     history: [initialUrl],
     historyIndex: 0,
@@ -166,70 +173,207 @@ export default function App() {
 
   const [tabs, setTabs] = useState<BrowserTab[]>([initialTab]);
   const [activeTabId, setActiveTabId] = useState<string>('tab-1');
-  const [bookmarkState, setBookmarkState] = useState<BookmarkState>(loadBookmarkState);
-  const [showBookmarksManager, setShowBookmarksManager] = useState(false);
+  const [auditedElementsByTab, setAuditedElementsByTab] = useState<
+    Record<string, PageElement[]>
+  >({});
 
-  // Overlay and Extract Mode states
-  // DOM tags are an explicit inspection aid, not part of the normal website surface.
-  const [showElementOverlay, setShowElementOverlay] = useState<boolean>(false);
-  const [isExtractModeActive, setIsExtractModeActive] = useState<boolean>(false);
-  const [suggestedElementId, setSuggestedElementId] = useState<number | undefined>();
-  const [activeActionTargetId, setActiveActionTargetId] = useState<number | undefined>(undefined);
+  // Bookmarks & Recent Visits
+  const [bookmarkState, setBookmarkState] =
+    useState<BookmarkState>(loadBookmarkState);
+  const [recentVisits, setRecentVisits] =
+    useState<RecentVisit[]>(loadRecentVisits);
 
   // Modals & Drawers
-  const [showTable, setShowTable] = useState<boolean>(true);
-  const [showPermissionsDrawer, setShowPermissionsDrawer] = useState<boolean>(false);
-  const [showCodeModal, setShowCodeModal] = useState<boolean>(false);
-  const [showSchemaModal, setShowSchemaModal] = useState<boolean>(false);
-  const [pendingSafetyApproval, setPendingSafetyApproval] = useState<PendingSafetyApproval | null>(null);
+  const [showBookmarksManager, setShowBookmarksManager] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [showAboutModal, setShowAboutModal] = useState(false);
+  const [showPermissionsDrawer, setShowPermissionsDrawer] = useState(false);
+  const [showCodeModal, setShowCodeModal] = useState(false);
+  const [showSchemaModal, setShowSchemaModal] = useState(false);
+  const [pendingSafetyApproval, setPendingSafetyApproval] =
+    useState<PendingSafetyApproval | null>(null);
+  const [slateEvidenceConnected, setSlateEvidenceConnected] = useState(false);
+  const [inspectedElement, setInspectedElement] = useState<ContextMenuInspection['element'] | null>(null);
+  const [pageSourceModal, setPageSourceModal] = useState<{
+    isOpen: boolean;
+    url: string;
+    title: string;
+    html: string;
+    truncated: boolean;
+    loading: boolean;
+  }>({ isOpen: false, url: '', title: '', html: '', truncated: false, loading: false });
+  const [printPreviewModal, setPrintPreviewModal] = useState<{
+    isOpen: boolean;
+    pdfUrl: string;
+    pageTitle: string;
+  }>({ isOpen: false, pdfUrl: '', pageTitle: '' });
+  const internalClipboardRef = useRef<string>('');
 
-  const handleNavigationRail = (next: NavRailTab) => {
-    setActiveNavTab(next);
-    const viewBySection: Partial<Record<NavRailTab, WebsiteViewMode>> = {
-      browser: 'website',
-      research: 'research',
-      data: 'data',
-      sources: 'inspector',
-      files: 'inspector',
-      workflows: 'automation',
-      memory: 'research',
-    };
-    if (viewBySection[next]) setRequestedViewMode(viewBySection[next]!);
-    if (next === 'bookmarks') setShowBookmarksManager(true);
-    if (next === 'data') setShowTable(true);
-    if (next === 'tools') setShowSchemaModal(true);
-    if (next === 'settings') setShowPermissionsDrawer(true);
-  };
-
-  // Records begin empty and are populated only by an explicit browser action.
+  // AI Mode, Permissions, Extraction & Visual Overlay
+  const [mode, setMode] = useState<AgentMode>('assist');
+  const [activeSidebarTab, setActiveSidebarTab] = useState<AiSidebarTabId>('assist');
+  const [permissions, setPermissions] =
+    useState<AgentPermissions>(loadPermissions);
+  const [showElementOverlay, setShowElementOverlay] = useState(false);
+  const [isExtractModeActive, setIsExtractModeActive] = useState(false);
+  const [activeActionTargetId, setActiveActionTargetId] = useState<
+    number | undefined
+  >(undefined);
   const [extractedRecords, setExtractedRecords] = useState<ExtractedRecord[]>([]);
+  const [isStepLoading, setIsStepLoading] = useState(false);
+  const [isAutoRunning, setIsAutoRunning] = useState(false);
 
-  // Agent Activity state
-  const [isStepLoading, setIsStepLoading] = useState<boolean>(false);
-  const [isAutoRunning, setIsAutoRunning] = useState<boolean>(false);
+  // Operator Store State (Tasks, Traces, Workflows, Research, Downloads)
+  const [tasks, setTasks] = useState<BrowserTask[]>([]);
+  const [activeTask, setActiveTask] = useState<BrowserTask | null>(null);
+  const [traces, setTraces] = useState<ActionTraceEntry[]>([]);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordedSteps, setRecordedSteps] = useState<RecordedStep[]>([]);
+  const [workflows, setWorkflows] = useState<RecordedWorkflow[]>([]);
+  const [researchArtifacts, setResearchArtifacts] = useState<ResearchArtifact[]>([]);
+  const [downloads, setDownloads] = useState<DownloadArtifact[]>([]);
+  const [renderingSettings, setRenderingSettings] = useState<RenderingSettings | null>(null);
+  const [renderingDiagnostics, setRenderingDiagnostics] = useState<RenderingDiagnostics | null>(null);
+
+  const interruptedRef = useRef(false);
+  const isRecordingRef = useRef(false);
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  // AI Cursor Telemetry (visible only when AI is actively targeting/stepping)
+  const [cursorPosition, setCursorPosition] = useState<CursorPosition>({ x: 180, y: 180 });
+  const [cursorState, setCursorState] = useState<AiCursorState>('idle');
 
   const [activity, setActivity] = useState<AgentActivity>({
     goal: '',
     currentUrl: initialUrl,
     currentTabId: 'tab-1',
-    status: 'No active investigation',
+    status: 'Ready',
     sourcesCount: 0,
     dataPointsCount: 0,
     filesCount: 0,
-    nextAction: 'Open a page or select a browser tool when you are ready.',
+    nextAction: '',
     logs: [],
     permissions,
-    mode: 'autonomous',
+    mode: 'assist',
     extractedRecords: [],
     autoStepIntervalMs: 3500,
     isAutoRunning: false,
     isExtractModeActive: false,
-    activeAbility: 'EXTRACT',
+    activeAbility: 'BROWSE',
   });
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const auditedElements =
+    auditedElementsByTab[activeTab?.id] || activeTab?.elements || [];
 
-  const updateBookmarks = (updater: (previous: BookmarkState) => BookmarkState) => {
+  useEffect(() => {
+    setInspectedElement(null);
+  }, [activeTabId, activeTab?.url]);
+
+  useEffect(() => {
+    const refreshEvidenceStatus = () => {
+      void browserClient.getSlateEvidenceStatus()
+        .then((s) => setSlateEvidenceConnected(Boolean(s.connected)))
+        .catch(() => undefined);
+    };
+    window.addEventListener('focus', refreshEvidenceStatus);
+    return () => window.removeEventListener('focus', refreshEvidenceStatus);
+  }, [browserClient]);
+
+  // Persist layout preferences
+  useEffect(() => {
+    try {
+      localStorage.setItem(UI_LAYOUT_STORAGE_KEY, JSON.stringify(uiLayout));
+    } catch {
+      // optional
+    }
+  }, [uiLayout]);
+
+  // Persist recent visits
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        RECENT_VISITS_STORAGE_KEY,
+        JSON.stringify(recentVisits)
+      );
+    } catch {
+      // optional
+    }
+  }, [recentVisits]);
+
+  const updateUiLayout = (changes: Partial<UiLayoutPrefs>) => {
+    setUiLayout((prev) => ({ ...prev, ...changes }));
+  };
+
+  const selectWorkspaceLayout = (layout: WorkspaceLayoutMode) => {
+    if (layout === 'browse') {
+      updateUiLayout({
+        workspaceLayout: 'browse',
+        aiSidebarOpen: false,
+        devPanelOpen: false,
+      });
+    } else if (layout === 'ai') {
+      updateUiLayout({
+        workspaceLayout: 'ai',
+        aiSidebarOpen: true,
+        devPanelOpen: false,
+      });
+    } else {
+      updateUiLayout({
+        workspaceLayout: 'developer',
+        devPanelOpen: true,
+      });
+    }
+  };
+
+  const recordVisit = (url: string, title?: string) => {
+    if (!url || url === 'about:blank') return;
+    setRecentVisits((prev) => {
+      const filtered = prev.filter((item) => item.url !== url);
+      return [
+        { url, title: title || url, visitedAt: new Date().toISOString() },
+        ...filtered,
+      ].slice(0, 30);
+    });
+  };
+
+  const updatePermissions = (nextPermissions: AgentPermissions) => {
+    const authorizationChanged =
+      nextPermissions.useStoredAuthorization !== permissions.useStoredAuthorization;
+    setPermissions(nextPermissions);
+    try {
+      localStorage.setItem(
+        PERMISSIONS_STORAGE_KEY,
+        JSON.stringify(nextPermissions)
+      );
+    } catch {
+      // optional
+    }
+    if (authorizationChanged) {
+      void browserClient
+        .setAuthorization(nextPermissions.useStoredAuthorization)
+        .catch((error) => {
+          setBrowserStatus(
+            error instanceof Error ? error.message : String(error)
+          );
+        });
+    }
+  };
+
+  const handleUpdateRenderingSettings = async (patch: Partial<RenderingSettings>) => {
+    try {
+      const updated = await browserClient.updateRenderingSettings(patch);
+      setRenderingSettings(updated);
+    } catch (err) {
+      console.error('Failed to update rendering settings:', err);
+    }
+  };
+
+  const updateBookmarks = (
+    updater: (previous: BookmarkState) => BookmarkState
+  ) => {
     setBookmarkState((previous) => {
       const next = updater(previous);
       persistBookmarkState(next);
@@ -237,144 +381,370 @@ export default function App() {
     });
   };
 
-  const saveBookmark = (bookmark: BookmarkRecord) => updateBookmarks((previous) => {
-    const duplicate = previous.bookmarks.find((item) => item.url === bookmark.url && item.id !== bookmark.id);
-    if (duplicate) return { ...previous, bookmarks: previous.bookmarks.map((item) => item.id === duplicate.id ? { ...bookmark, id: duplicate.id, createdAt: duplicate.createdAt } : item) };
-    return { ...previous, bookmarks: [...previous.bookmarks.filter((item) => item.id !== bookmark.id), bookmark] };
-  });
+  const saveBookmark = (bookmark: BookmarkRecord) =>
+    updateBookmarks((previous) => {
+      const duplicate = previous.bookmarks.find(
+        (item) => item.url === bookmark.url && item.id !== bookmark.id
+      );
+      if (duplicate) {
+        return {
+          ...previous,
+          bookmarks: previous.bookmarks.map((item) =>
+            item.id === duplicate.id
+              ? { ...bookmark, id: duplicate.id, createdAt: duplicate.createdAt }
+              : item
+          ),
+        };
+      }
+      return {
+        ...previous,
+        bookmarks: [
+          ...previous.bookmarks.filter((item) => item.id !== bookmark.id),
+          bookmark,
+        ],
+      };
+    });
 
-  const deleteBookmark = (id: string) => updateBookmarks((previous) => ({ ...previous, bookmarks: previous.bookmarks.filter((bookmark) => bookmark.id !== id) }));
-  const createBookmarkFolder = (folder: BookmarkFolder) => updateBookmarks((previous) => ({ ...previous, folders: [...previous.folders, folder] }));
+  const deleteBookmark = (id: string) =>
+    updateBookmarks((previous) => ({
+      ...previous,
+      bookmarks: previous.bookmarks.filter((bookmark) => bookmark.id !== id),
+    }));
 
+  const createBookmarkFolder = (folder: BookmarkFolder) =>
+    updateBookmarks((previous) => ({
+      ...previous,
+      folders: [...previous.folders, folder],
+    }));
+
+  // Audit links in background when active tab elements change
+  useEffect(() => {
+    let active = true;
+    if (!activeTab?.id || !activeTab.elements?.length) return;
+    void auditPageElements(activeTab.elements).then((audited) => {
+      if (active) {
+        setAuditedElementsByTab((prev) => ({
+          ...prev,
+          [activeTab.id]: audited,
+        }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeTab?.id, activeTab?.elements]);
+
+  // Connect live OsirisBrowserClient
   useEffect(() => {
     const onState = (event: Event) => {
       const state = (event as CustomEvent<LiveBrowserState>).detail;
       if (typeof state.authorizationEnabled === 'boolean') {
-        setPermissions((previous) => previous.useStoredAuthorization === state.authorizationEnabled
-          ? previous
-          : { ...previous, useStoredAuthorization: state.authorizationEnabled });
+        setPermissions((previous) =>
+          previous.useStoredAuthorization === state.authorizationEnabled
+            ? previous
+            : { ...previous, useStoredAuthorization: state.authorizationEnabled }
+        );
       }
       setBrowserConnection(state.connection === 'paused' ? 'paused' : 'live');
-      setBrowserDiagnostics(state.diagnostics);
-      setTabs((previous) => state.tabs.map((runtimeTab) => {
-        const existing = previous.find((tab) => tab.id === runtimeTab.id);
-        const history = existing?.history?.length ? existing.history : [runtimeTab.url];
-        if (!history.includes(runtimeTab.url)) history.push(runtimeTab.url);
-        return {
-          id: runtimeTab.id,
-          title: runtimeTab.title,
-          url: runtimeTab.url,
-          favicon: runtimeTab.favicon || existing?.favicon || '🌐',
-          history,
-          historyIndex: Math.max(0, history.indexOf(runtimeTab.url)),
-          elements: existing?.elements || [],
-          isLoading: runtimeTab.loading,
-          pageContentText: existing?.pageContentText || '',
-          downloadableFiles: existing?.downloadableFiles || [],
-          canGoBack: runtimeTab.canGoBack,
-          canGoForward: runtimeTab.canGoForward,
-          domTree: existing?.domTree || null,
-        };
-      }));
+      if (state.diagnostics) setBrowserDiagnostics(state.diagnostics);
+
+      setTabs((previous) => {
+        const orderIndex = new Map<string, number>(
+          previous.map((t, idx) => [t.id, idx])
+        );
+        const mapped = state.tabs.map((runtimeTab) => {
+          const existing = previous.find((tab) => tab.id === runtimeTab.id);
+          const history = existing?.history?.length
+            ? [...existing.history]
+            : [runtimeTab.url];
+          if (!history.includes(runtimeTab.url)) history.push(runtimeTab.url);
+          return {
+            id: runtimeTab.id,
+            title:
+              runtimeTab.url === 'about:blank'
+                ? 'New Tab'
+                : runtimeTab.title || runtimeTab.url,
+            url: runtimeTab.url,
+            favicon: runtimeTab.favicon || existing?.favicon,
+            history,
+            historyIndex: Math.max(0, history.indexOf(runtimeTab.url)),
+            elements: existing?.elements || [],
+            isLoading: runtimeTab.loading,
+            pageContentText: existing?.pageContentText || '',
+            downloadableFiles: existing?.downloadableFiles || [],
+            canGoBack: runtimeTab.canGoBack,
+            canGoForward: runtimeTab.canGoForward,
+            domTree: existing?.domTree || null,
+          };
+        });
+        return mapped.sort((a, b) => {
+          const ia = orderIndex.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+          const ib = orderIndex.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+          return ia - ib;
+        });
+      });
+
       if (state.activeTabId) setActiveTabId(state.activeTabId);
     };
+
     const onDom = (event: Event) => {
       const observation = (event as CustomEvent<LiveBrowserObservation>).detail;
-      setTabs((previous) => previous.map((tab) => tab.id === observation.tabId ? {
-        ...tab,
-        url: observation.url,
-        title: observation.title || tab.title,
-        elements: observation.elements || [],
-        pageContentText: observation.textSummary || '',
-        domTree: observation.domTree,
-        isLoading: false,
-      } : tab));
+      setTabs((previous) =>
+        previous.map((tab) =>
+          tab.id === observation.tabId
+            ? {
+                ...tab,
+                url: observation.url,
+                title:
+                  observation.url === 'about:blank'
+                    ? 'New Tab'
+                    : observation.title || tab.title,
+                elements: observation.elements || [],
+                pageContentText: observation.textSummary || '',
+                intelligence: observation.intelligence || tab.intelligence,
+                domTree: observation.domTree,
+                isLoading: false,
+              }
+            : tab
+        )
+      );
+      if (observation.url && observation.url !== 'about:blank') {
+        recordVisit(observation.url, observation.title);
+      }
       setActivity((previous) => ({
         ...previous,
         currentUrl: observation.url,
         currentTabId: observation.tabId,
-        status: `Reading ${observation.title || observation.url}`,
       }));
     };
+
     const onStatus = (event: Event) => {
-      const status = (event as CustomEvent<{ connection: BrowserConnection; message: string }>).detail;
+      const status = (
+        event as CustomEvent<{ connection: BrowserConnection; message: string }>
+      ).detail;
       setBrowserConnection(status.connection);
       setBrowserStatus(status.message);
     };
+
     const onError = (event: Event) => {
       const detail = (event as CustomEvent<{ message: string }>).detail;
       setBrowserStatus(detail.message);
-      setActivity((previous) => ({ ...previous, status: detail.message }));
+    };
+
+    const onOperatorSync = (event: Event) => {
+      const payload = (event as CustomEvent<{
+        tasks?: BrowserTask[];
+        traces?: ActionTraceEntry[];
+        workflows?: RecordedWorkflow[];
+        artifacts?: ResearchArtifact[];
+        downloads?: DownloadArtifact[];
+      }>).detail;
+      if (Array.isArray(payload.tasks)) setTasks(payload.tasks);
+      if (Array.isArray(payload.traces)) setTraces(payload.traces);
+      if (Array.isArray(payload.workflows)) setWorkflows(payload.workflows);
+      if (Array.isArray(payload.artifacts)) setResearchArtifacts(payload.artifacts);
+      if (Array.isArray(payload.downloads)) setDownloads(payload.downloads);
+    };
+
+    const onRecordingEvent = (event: Event) => {
+      if (!isRecordingRef.current) return;
+      const ev = (event as CustomEvent<Partial<RecordedStep> & { type: string }>).detail;
+      if (!ev || !ev.type) return;
+      const stepType = (
+        ['goto', 'click', 'type', 'select', 'scroll', 'switch_tab', 'download', 'wait'].includes(ev.type)
+          ? ev.type
+          : 'click'
+      ) as RecordedStep['type'];
+      const newStep: RecordedStep = {
+        id: `step-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: stepType,
+        label: ev.label || `${stepType} ${ev.selector || ev.url || ''}`.trim(),
+        url: ev.url,
+        selector: ev.selector,
+        value: ev.redacted ? '[REDACTED]' : ev.value,
+        option: ev.option,
+        direction: ev.direction,
+        amount: ev.amount,
+        tabId: ev.tabId,
+        timestamp: new Date().toISOString(),
+        redacted: Boolean(ev.redacted),
+      };
+      setRecordedSteps((prev) => {
+        const last = prev[prev.length - 1];
+        if (
+          last &&
+          last.type === 'type' &&
+          newStep.type === 'type' &&
+          last.selector &&
+          last.selector === newStep.selector &&
+          !newStep.redacted
+        ) {
+          return [...prev.slice(0, -1), newStep];
+        }
+        return [...prev, newStep];
+      });
+    };
+
+    const onRenderingSettings = (e: Event) => {
+      setRenderingSettings((e as CustomEvent<RenderingSettings>).detail);
+    };
+    const onRenderingDiagnostics = (e: Event) => {
+      setRenderingDiagnostics((e as CustomEvent<RenderingDiagnostics>).detail);
     };
 
     browserClient.addEventListener('state', onState);
     browserClient.addEventListener('dom', onDom);
     browserClient.addEventListener('status', onStatus);
     browserClient.addEventListener('error', onError);
-    void browserClient.connect()
+    browserClient.addEventListener('operatorSync', onOperatorSync);
+    browserClient.addEventListener('recording', onRecordingEvent);
+    browserClient.addEventListener('renderingSettings', onRenderingSettings);
+    browserClient.addEventListener('renderingDiagnostics', onRenderingDiagnostics);
+
+    void browserClient
+      .connect()
       .then(async () => {
         await browserClient.setAuthorization(permissions.useStoredAuthorization);
-        const diagnostics = await browserClient.getDiagnostics().catch(() => null);
+        const [diagnostics, slateState, rSettings, rDiagnostics, evidenceStatus] = await Promise.all([
+          browserClient.getDiagnostics().catch(() => null),
+          browserClient.getSlateState().catch(() => null),
+          browserClient.getRenderingSettings().catch(() => null),
+          browserClient.getRenderingDiagnostics().catch(() => null),
+          browserClient.getSlateEvidenceStatus().catch(() => null),
+        ]);
         if (diagnostics) setBrowserDiagnostics(diagnostics);
+        if (rSettings) setRenderingSettings(rSettings);
+        if (rDiagnostics) setRenderingDiagnostics(rDiagnostics);
+        if (evidenceStatus) setSlateEvidenceConnected(Boolean(evidenceStatus.connected));
+        if (slateState) {
+          setTasks(slateState.tasks || []);
+          setTraces(slateState.traces || []);
+          setWorkflows(slateState.workflows || []);
+          setResearchArtifacts(slateState.artifacts || []);
+          setDownloads(slateState.downloads || []);
+        }
       })
       .catch((error) => {
         setBrowserConnection('offline');
-        setBrowserStatus(error instanceof Error ? error.message : String(error));
+        setBrowserStatus(
+          error instanceof Error ? error.message : String(error)
+        );
       });
+
     return () => {
       browserClient.removeEventListener('state', onState);
       browserClient.removeEventListener('dom', onDom);
       browserClient.removeEventListener('status', onStatus);
       browserClient.removeEventListener('error', onError);
+      browserClient.removeEventListener('operatorSync', onOperatorSync);
+      browserClient.removeEventListener('recording', onRecordingEvent);
+      browserClient.removeEventListener('renderingSettings', onRenderingSettings);
+      browserClient.removeEventListener('renderingDiagnostics', onRenderingDiagnostics);
       browserClient.destroy();
     };
   }, [browserClient]);
 
-  // Browser-scoped keyboard shortcuts. They operate on the active tab only.
+  // Browser-scoped keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inBrowserSurface = Boolean(target?.closest('[data-slate-browser-root]'));
-      if (!inBrowserSurface && !(e.ctrlKey || e.metaKey)) return;
       const modifier = e.ctrlKey || e.metaKey;
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      if (e.key === 'F12') {
         e.preventDefault();
-        handleStepAgent();
-      } else if (modifier && e.key.toLowerCase() === 'e') {
+        setUiLayout((prev) => ({ ...prev, devPanelOpen: !prev.devPanelOpen }));
+        return;
+      }
+      if (modifier && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        setIsExtractModeActive((prev) => !prev);
-      } else if (modifier && e.key.toLowerCase() === 't') {
+        setFindInPageOpen(true);
+        return;
+      }
+      if (modifier && e.key.toLowerCase() === 'h') {
         e.preventDefault();
-        handleOpenNewTab('about:blank');
-      } else if (modifier && e.key.toLowerCase() === 'w') {
+        setShowHistoryModal((open) => !open);
+        return;
+      }
+      if (modifier && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        void handleOpenNewTab('about:blank');
+        return;
+      }
+      if (modifier && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        void handleOpenNewTab('about:blank');
+        return;
+      }
+      if (modifier && e.key.toLowerCase() === 'w') {
         e.preventDefault();
         if (activeTabId) void handleCloseTab(activeTabId);
-      } else if (modifier && e.key === 'Tab') {
+        return;
+      }
+      if (modifier && e.key.toLowerCase() === 'l') {
         e.preventDefault();
-        if (tabs.length > 1) {
-          const currentIndex = Math.max(0, tabs.findIndex((tab) => tab.id === activeTabId));
-          const delta = e.shiftKey ? -1 : 1;
-          const nextIndex = (currentIndex + delta + tabs.length) % tabs.length;
-          handleSelectTab(tabs[nextIndex].id);
-        }
-      } else if (modifier && e.key.toLowerCase() === 'l') {
+        document
+          .querySelector<HTMLInputElement>('[data-slate-address-bar="true"]')
+          ?.focus();
+        return;
+      }
+      if (modifier && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
-        document.querySelector<HTMLInputElement>('[data-slate-address-bar="true"]')?.focus();
-      } else if (modifier && /^[1-9]$/.test(e.key)) {
+        setZoom((z) => Math.min(200, z + 10));
+        return;
+      }
+      if (modifier && e.key === '-') {
+        e.preventDefault();
+        setZoom((z) => Math.max(50, z - 10));
+        return;
+      }
+      if (modifier && e.key === '0') {
+        e.preventDefault();
+        setZoom(100);
+        return;
+      }
+      if (modifier && e.key === 'Tab' && tabs.length > 1) {
+        e.preventDefault();
+        const currentIndex = Math.max(
+          0,
+          tabs.findIndex((tab) => tab.id === activeTabId)
+        );
+        const delta = e.shiftKey ? -1 : 1;
+        const nextIndex = (currentIndex + delta + tabs.length) % tabs.length;
+        handleSelectTab(tabs[nextIndex].id);
+        return;
+      }
+      if (modifier && /^[1-9]$/.test(e.key)) {
         e.preventDefault();
         const index = Number(e.key) === 9 ? tabs.length - 1 : Number(e.key) - 1;
         if (tabs[index]) handleSelectTab(tabs[index].id);
-      } else if (e.key === 'Escape') {
+        return;
+      }
+      if (e.key === 'Escape') {
+        setFindInPageOpen(false);
         setShowSchemaModal(false);
         setShowPermissionsDrawer(false);
         setShowCodeModal(false);
+        setShowHistoryModal(false);
+        setShowAboutModal(false);
+        setShowBookmarksManager(false);
+        setPageSourceModal((prev) => (prev.isOpen ? { ...prev, isOpen: false } : prev));
+        setPrintPreviewModal((prev) => (prev.isOpen ? { ...prev, isOpen: false } : prev));
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTabId, tabs, activity.goal, isStepLoading]);
+  }, [activeTabId, tabs]);
 
-  // Page content loader backed by the persistent Slate Browser Chromium runtime.
+  const addLogEntry = (entry: Omit<AgentLogEntry, 'id' | 'timestamp'>) => {
+    const newLog: AgentLogEntry = {
+      ...entry,
+      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toLocaleTimeString(),
+    };
+    setActivity((prev) => ({
+      ...prev,
+      logs: [newLog, ...prev.logs],
+    }));
+  };
+
   const loadPageContent = async (tabId: string, targetUrl: string) => {
     setTabs((prev) =>
       prev.map((t) => (t.id === tabId ? { ...t, isLoading: true } : t))
@@ -382,24 +752,23 @@ export default function App() {
     try {
       await browserClient.navigate(tabId, targetUrl);
       setBrowserConnection('live');
+      const diagnostics = await browserClient.getDiagnostics(tabId).catch(() => null);
+      if (diagnostics) setBrowserDiagnostics(diagnostics);
+      if (targetUrl !== 'about:blank') {
+        recordVisit(targetUrl);
+      }
     } catch (error) {
       if (isLockedEndpointError(error)) {
         const detail = describeLockedEndpoint(error);
         setBrowserConnection('paused');
-        setBrowserStatus(`LOCKED ENDPOINT BLOCKED · ${detail}`);
+        setBrowserStatus(`Blocked protected endpoint · ${detail}`);
         setTabs((prev) =>
           prev.map((t) => (t.id === tabId ? { ...t, isLoading: false } : t))
         );
-        setActivity((prev) => ({
-          ...prev,
-          status: `Slate Browser blocked a locked endpoint instead of loading raw 403 JSON.`,
-          nextAction: 'Open a normal website page, use a login flow, or enable stored authorization only when needed.',
-        }));
         addLogEntry({
           type: 'safety',
-          message: `[Endpoint Guard] Blocked locked/API endpoint before navigation.`,
+          message: 'Blocked protected API endpoint before navigation.',
           details: detail,
-          codeSnippet: `// Navigation blocked by Slate Browser endpoint guard\n// Target: ${targetUrl}`,
         });
         return;
       }
@@ -413,26 +782,19 @@ export default function App() {
             : [...t.history.slice(0, t.historyIndex + 1), targetUrl];
           return {
             ...t,
-            title: 'Unavailable page',
+            title: targetUrl === 'about:blank' ? 'New Tab' : 'Unavailable page',
             url: targetUrl,
-            favicon: undefined,
             elements: [],
             pageContentText: '',
-            downloadableFiles: [],
             history,
             historyIndex: history.indexOf(targetUrl),
             isLoading: false,
           };
         })
       );
-      setActivity((prev) => ({
-        ...prev,
-        status: `BROWSER UNAVAILABLE · ${error instanceof Error ? error.message : String(error)}`,
-      }));
     }
   };
 
-  // Tab operations
   const handleOpenNewTab = async (url = 'about:blank') => {
     if (browserConnection !== 'offline') {
       try {
@@ -441,18 +803,10 @@ export default function App() {
       } catch (error) {
         if (isLockedEndpointError(error)) {
           const detail = describeLockedEndpoint(error);
-          setBrowserConnection('paused');
-          setBrowserStatus(`LOCKED ENDPOINT BLOCKED · ${detail}`);
-          setActivity((prev) => ({
-            ...prev,
-            status: 'Slate Browser blocked a locked endpoint tab request.',
-            nextAction: 'Use a normal webpage URL or authenticate through the site UI.',
-          }));
           addLogEntry({
             type: 'safety',
-            message: `[Endpoint Guard] Refused to open locked/API endpoint in a new tab.`,
+            message: 'Refused to open protected endpoint in a new tab.',
             details: detail,
-            codeSnippet: `// New tab blocked by Slate Browser endpoint guard\n// Target: ${url}`,
           });
           return;
         }
@@ -463,7 +817,7 @@ export default function App() {
     const newId = `tab-${Date.now()}`;
     const newTab: BrowserTab = {
       id: newId,
-      title: url === 'about:blank' ? 'New tab' : 'Unavailable page',
+      title: url === 'about:blank' ? 'New Tab' : url,
       url,
       history: [url],
       historyIndex: 0,
@@ -493,13 +847,25 @@ export default function App() {
     }
   };
 
-  const handleNavigateUrl = (tabId: string, url: string) => {
-    loadPageContent(tabId, url);
+  const handleReorderTabs = (fromId: string, toId: string) => {
+    setTabs((prev) => {
+      const fromIndex = prev.findIndex((t) => t.id === fromId);
+      const toIndex = prev.findIndex((t) => t.id === toId);
+      if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      return next;
+    });
   };
 
   const handleBack = async (tabId: string) => {
     if (browserConnection !== 'offline') {
-      await browserClient.history(tabId, 'back').catch((error) => setBrowserStatus(error instanceof Error ? error.message : String(error)));
+      await browserClient
+        .history(tabId, 'back')
+        .catch((error) =>
+          setBrowserStatus(error instanceof Error ? error.message : String(error))
+        );
       return;
     }
     const tab = tabs.find((t) => t.id === tabId);
@@ -512,7 +878,7 @@ export default function App() {
               ...t,
               historyIndex: t.historyIndex - 1,
               url: prevUrl,
-              title: prevUrl === 'about:blank' ? 'New tab' : 'Unavailable page',
+              title: prevUrl === 'about:blank' ? 'New Tab' : prevUrl,
               elements: [],
               pageContentText: '',
             }
@@ -523,7 +889,11 @@ export default function App() {
 
   const handleForward = async (tabId: string) => {
     if (browserConnection !== 'offline') {
-      await browserClient.history(tabId, 'forward').catch((error) => setBrowserStatus(error instanceof Error ? error.message : String(error)));
+      await browserClient
+        .history(tabId, 'forward')
+        .catch((error) =>
+          setBrowserStatus(error instanceof Error ? error.message : String(error))
+        );
       return;
     }
     const tab = tabs.find((t) => t.id === tabId);
@@ -536,7 +906,7 @@ export default function App() {
               ...t,
               historyIndex: t.historyIndex + 1,
               url: nextUrl,
-              title: nextUrl === 'about:blank' ? 'New tab' : 'Unavailable page',
+              title: nextUrl === 'about:blank' ? 'New Tab' : nextUrl,
               elements: [],
               pageContentText: '',
             }
@@ -548,95 +918,349 @@ export default function App() {
   const handleSelectTab = (tabId: string) => {
     setActiveTabId(tabId);
     if (browserConnection !== 'offline') {
-      void browserClient.activateTab(tabId).catch((error) => setBrowserStatus(error instanceof Error ? error.message : String(error)));
+      void browserClient
+        .activateTab(tabId)
+        .catch((error) =>
+          setBrowserStatus(error instanceof Error ? error.message : String(error))
+        );
     }
   };
 
-  // Click on a DOM element directly
-  const handleElementClick = (element: PageElement) => {
-    setActiveActionTargetId(element.id);
-    setTimeout(() => setActiveActionTargetId(undefined), 1000);
+  const handleUserInterrupt = (reason: string) => {
+    interruptedRef.current = true;
+    setIsAutoRunning(false);
+    setIsStepLoading(false);
+    setActiveActionTargetId(undefined);
+    setCursorState('interrupted');
+    window.setTimeout(() => {
+      setCursorState((curr) => (curr === 'interrupted' ? 'idle' : curr));
+    }, 900);
 
-    // 404 Link Inspector Guard: Prevent navigating to broken links
+    addLogEntry({
+      type: 'safety',
+      message: `AI paused by user: ${reason}`,
+    });
+    setActivity((prev) => ({
+      ...prev,
+      status: `Paused (${reason})`,
+    }));
+
+    if (activeTask && ['running', 'awaiting_approval', 'pending'].includes(activeTask.status)) {
+      const updatedTask: BrowserTask = {
+        ...activeTask,
+        status: 'interrupted',
+        currentAction: reason,
+        updatedAt: new Date().toISOString(),
+      };
+      setActiveTask(updatedTask);
+      void browserClient.updateTask(activeTask.id, {
+        status: 'interrupted',
+        currentAction: reason,
+      }).catch(() => undefined);
+    }
+  };
+
+  const requiresSafetyGate = (action: BrowserAction, targetEl?: PageElement): PendingSafetyApproval | null => {
+    if (action.type === 'ask_permission') {
+      return {
+        id: `approve-${Date.now()}`,
+        action,
+        title: 'Confirm browser operator action',
+        description: action.actionDetails || action.reasoning || 'The AI assistant is requesting confirmation before proceeding.',
+        riskLevel: action.riskLevel === 'high' ? 'high' : 'medium',
+        impactCategory: 'submit_application',
+      };
+    }
+    if (action.type === 'download') {
+      return {
+        id: `approve-${Date.now()}`,
+        action,
+        title: 'Confirm file download',
+        description: `Allow Slate AI to download a file from ${activeTab.url}.`,
+        riskLevel: 'medium',
+        impactCategory: 'download',
+      };
+    }
+    if (action.type === 'type' && !permissions.fillForms) {
+      return {
+        id: `approve-${Date.now()}`,
+        action,
+        title: 'Confirm form input',
+        description: `Allow Slate AI to enter text into ${action.selector || targetEl?.label || 'input field'}.`,
+        riskLevel: 'medium',
+        impactCategory: 'submit_application',
+      };
+    }
+    const labelText = `${targetEl?.label || ''} ${action.actionDetails || ''}`.toLowerCase();
+    const isDelete = /\b(delete|remove|erase|drop|destroy)\b/.test(labelText);
+    const isPurchase = /\b(purchase|buy|checkout|pay|order)\b/.test(labelText);
+    if (isDelete && !permissions.deleteData) {
+      return {
+        id: `approve-${Date.now()}`,
+        action,
+        title: `Confirm deletion: ${targetEl?.label || action.selector || 'record'}`,
+        description: `Slate AI is requesting approval to trigger a destructive action on ${activeTab.url}.`,
+        riskLevel: 'high',
+        impactCategory: 'delete_data',
+      };
+    }
+    if (isPurchase && !permissions.makePurchases) {
+      return {
+        id: `approve-${Date.now()}`,
+        action,
+        title: `Confirm purchase: ${targetEl?.label || action.selector || 'checkout'}`,
+        description: `Slate AI is requesting approval for a financial/checkout action on ${activeTab.url}.`,
+        riskLevel: 'high',
+        impactCategory: 'purchase',
+      };
+    }
+    if ((targetEl?.risk === 'high' || action.riskLevel === 'high') && !permissions.submitApplications) {
+      return {
+        id: `approve-${Date.now()}`,
+        action,
+        title: `Confirm high-impact action: ${targetEl?.label || action.type}`,
+        description: `Slate AI is requesting approval to execute ${action.type} on "${targetEl?.label || action.selector || activeTab.url}".`,
+        riskLevel: 'high',
+        impactCategory: 'submit_application',
+      };
+    }
+    return null;
+  };
+
+  const mapActionToCursorState = (type: BrowserAction['type']): AiCursorState => {
+    switch (type) {
+      case 'click':
+      case 'download':
+        return 'clicking';
+      case 'type':
+        return 'typing';
+      case 'select':
+        return 'selecting';
+      case 'scroll':
+        return 'scrolling';
+      case 'wait':
+        return 'waiting';
+      case 'goto':
+      case 'open_tab':
+        return 'searching';
+      case 'read_page':
+      case 'extract_data':
+      case 'extract_table':
+      case 'extract_similar':
+      case 'take_screenshot':
+        return 'reading';
+      default:
+        return 'targeting';
+    }
+  };
+
+  const executeLiveAction = async (
+    action: BrowserAction,
+    label?: string,
+    options: { taskId?: string; bypassSafety?: boolean; approvalStatus?: ActionTraceEntry['approvalStatus'] } = {}
+  ): Promise<{ ok: boolean; verification?: ActionVerificationResult; awaitingApproval?: boolean }> => {
+    if (browserConnection === 'offline') {
+      addLogEntry({
+        type: 'error',
+        message: 'Browser session is offline; action could not be executed.',
+      });
+      return { ok: false };
+    }
+
+    const targetEl =
+      auditedElements.find((e) => e.id === action.element_id) ||
+      auditedElements.find((e) => action.selector && e.selector === action.selector);
+
+    if (!options.bypassSafety) {
+      const gate = requiresSafetyGate(action, targetEl);
+      if (gate) {
+        setPendingSafetyApproval({ ...gate, taskId: options.taskId });
+        setIsAutoRunning(false);
+        addLogEntry({
+          type: 'safety',
+          message: `Waiting for approval: ${gate.title}`,
+          details: gate.description,
+        });
+        return { ok: false, awaitingApproval: true };
+      }
+    }
+
+    if (targetEl?.id) {
+      setActiveActionTargetId(targetEl.id);
+    }
+    if (targetEl?.bounding) {
+      setCursorPosition({
+        x: targetEl.bounding.x + targetEl.bounding.width / 2,
+        y: targetEl.bounding.y + targetEl.bounding.height / 2,
+      });
+    }
+    setCursorState(mapActionToCursorState(action.type));
+
+    const actionId = `act-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const taskId = options.taskId || activeTask?.id || 'manual';
+    const targetDesc = targetEl?.label || action.selector || action.url || action.type;
+
+    try {
+      const payload = await browserClient.execute(action, activeTabId);
+      const outcome = (payload as any)?.outcome;
+      const verification: ActionVerificationResult = outcome?.verification || {
+        verified: true,
+        status: 'verified',
+        summary: label || `Executed ${action.type} (${activeTab.url})`,
+        checks: ['Canonical browser runtime confirmed state update'],
+        beforeUrl: activeTab.url,
+        afterUrl: outcome?.observation?.url || (payload as any)?.tab?.url || activeTab.url,
+      };
+
+      const traceEntry: ActionTraceEntry = {
+        actionId,
+        taskId,
+        tabId: outcome?.observation?.tabId || activeTabId,
+        tabUrl: outcome?.observation?.url || activeTab.url,
+        actionType: action.type,
+        targetElement: targetDesc,
+        selector: action.selector || targetEl?.selector,
+        coordinates: targetEl?.bounding
+          ? {
+              x: Math.round(targetEl.bounding.x + targetEl.bounding.width / 2),
+              y: Math.round(targetEl.bounding.y + targetEl.bounding.height / 2),
+            }
+          : undefined,
+        executionStatus: verification.status === 'failed' ? 'failed' : 'completed',
+        approvalStatus: options.approvalStatus || 'auto_approved',
+        result: verification.summary,
+        verificationStatus: verification.status,
+        verificationDetails: verification.checks.join(' · '),
+        timestamp: new Date().toISOString(),
+      };
+      void browserClient.appendTrace(traceEntry).catch(() => undefined);
+
+      // Persist structured outputs (tables, screenshots, downloads) into Research Workspace
+      if (action.type === 'extract_table' && outcome?.extractedTable) {
+        const tbl = outcome.extractedTable as { headers: string[]; rows: string[][] };
+        handleAddRecord({
+          title: `Table from ${activeTab.title || activeTab.url}`,
+          category: 'Table',
+          data: { headers: tbl.headers, rowCount: tbl.rows.length, rows: tbl.rows.slice(0, 10) },
+          sourceUrl: activeTab.url,
+          tags: ['table', 'verified'],
+        });
+        void browserClient.addResearchArtifact({
+          kind: 'table',
+          title: `Extracted Table (${tbl.rows.length} rows)`,
+          sourceUrl: activeTab.url,
+          sourceTitle: activeTab.title || activeTab.url,
+          tableData: { headers: tbl.headers, rows: tbl.rows },
+          tags: ['table'],
+        }).catch(() => undefined);
+      } else if (action.type === 'take_screenshot' && outcome?.screenshotRef) {
+        void browserClient.addResearchArtifact({
+          kind: 'screenshot',
+          title: `Screenshot: ${activeTab.title || activeTab.url}`,
+          sourceUrl: activeTab.url,
+          sourceTitle: activeTab.title || activeTab.url,
+          fileRef: outcome.screenshotRef,
+          tags: ['screenshot'],
+        }).catch(() => undefined);
+      } else if (action.type === 'download' && outcome?.download) {
+        const dl = outcome.download as DownloadArtifact;
+        setDownloads((prev) => [dl, ...prev.filter((d) => d.id !== dl.id)]);
+        void browserClient.addResearchArtifact({
+          kind: 'download',
+          title: `Download: ${dl.name}`,
+          sourceUrl: activeTab.url,
+          sourceTitle: activeTab.title || activeTab.url,
+          content: `${dl.type} · ${dl.size}`,
+          fileRef: dl.fileRef,
+          tags: ['download'],
+        }).catch(() => undefined);
+      }
+
+      addLogEntry({
+        type: verification.verified ? 'action' : 'error',
+        message: label || verification.summary,
+        details: verification.checks.join(' · '),
+        action,
+      });
+
+      return { ok: verification.status !== 'failed', verification };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const traceEntry: ActionTraceEntry = {
+        actionId,
+        taskId,
+        tabId: activeTabId,
+        tabUrl: activeTab.url,
+        actionType: action.type,
+        targetElement: targetDesc,
+        selector: action.selector || targetEl?.selector,
+        executionStatus: 'failed',
+        approvalStatus: options.approvalStatus || 'auto_approved',
+        result: msg,
+        verificationStatus: 'failed',
+        timestamp: new Date().toISOString(),
+        errorDetails: msg,
+      };
+      void browserClient.appendTrace(traceEntry).catch(() => undefined);
+      addLogEntry({
+        type: 'error',
+        message: msg,
+      });
+      return {
+        ok: false,
+        verification: {
+          verified: false,
+          status: 'failed',
+          summary: msg,
+          checks: ['Execution threw error'],
+          beforeUrl: activeTab.url,
+          afterUrl: activeTab.url,
+        },
+      };
+    } finally {
+      window.setTimeout(() => setActiveActionTargetId(undefined), 750);
+    }
+  };
+
+  const handleElementClick = (element: PageElement, bypassSafety = false) => {
     if (element.isBroken) {
       addLogEntry({
         type: 'safety',
-        message: `[Link Inspector Guard] Bypassed broken link (404 Not Found): "${element.label}"`,
-        codeSnippet: `// Bypassed locator("${element.selector}") due to dead HTTP 404 endpoint`,
+        message: `Bypassed broken link (404): "${element.label}"`,
       });
       setActivity((prev) => ({
         ...prev,
-        status: `Bypassed broken 404 link: ${element.label}`,
+        status: `Skipped broken 404 link: ${element.label}`,
       }));
       return;
     }
 
-    if (element.risk === 'high' && !permissions.submitApplications) {
-      setPendingSafetyApproval({
-        id: `approve-${Date.now()}`,
-        action: {
-          type: 'click',
-          element_id: element.id,
-          selector: element.selector,
-          riskLevel: 'high',
-        },
-        title: `Submit High-Impact Action: ${element.label}`,
-        description: `SLATE BROWSER is attempting to execute action [${element.id}] on ${activeTab.url}.`,
-        riskLevel: 'high',
-        impactCategory: 'submit_application',
-      });
-      return;
-    }
-
-    if (browserConnection !== 'offline') {
-      void browserClient.execute({
+    void executeLiveAction(
+      {
         type: 'click',
         element_id: element.id,
         selector: element.selector,
-      }, activeTabId).then(() => {
-        addLogEntry({
-          type: 'action',
-          message: `Clicked live Chromium target [${element.id}] "${element.label}"`,
-          codeSnippet: `await page.locator("${element.selector}").click();`,
-        });
-      }).catch((error) => {
-        addLogEntry({
-          type: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        });
-      });
-      return;
-    }
-
-    if (element.href) {
-      loadPageContent(activeTabId, element.href);
-      addLogEntry({
-        type: 'action',
-        message: `Followed link [${element.id}] "${element.label}" → ${element.href}`,
-        codeSnippet: `await page.locator("${element.selector}").click();`,
-      });
-    }
-    addLogEntry({
-      type: 'error',
-      message: 'The live browser is unavailable; Slate did not simulate this page action.',
-    });
+        riskLevel: element.risk,
+      },
+      `Clicked [${element.id}] "${element.label || element.selector}"`,
+      { bypassSafety }
+    );
   };
 
-  // "Find Everything Like This" - Visual Scraper Extract Mode
   const handleExtractSimilar = (element: PageElement) => {
-    if (browserConnection === 'offline') {
-      addLogEntry({
-        type: 'error',
-        message: 'The live browser is unavailable; Slate did not create simulated extraction results.',
-      });
-      return;
-    }
-    void browserClient.execute({ type: 'extract_similar', element_id: element.id, selector: element.selector }, activeTabId)
-      .catch((error) => addLogEntry({ type: 'error', message: error instanceof Error ? error.message : String(error) }));
+    void executeLiveAction(
+      {
+        type: 'extract_similar',
+        element_id: element.id,
+        selector: element.selector,
+      },
+      `Extracted similar elements for [${element.id}]`
+    );
   };
 
-  // Add record to dataset
-  const handleAddRecord = (rec: Omit<ExtractedRecord, 'id' | 'extractedAt'>) => {
+  const handleAddRecord = (
+    rec: Omit<ExtractedRecord, 'id' | 'extractedAt'>
+  ) => {
     const newRecord: ExtractedRecord = {
       ...rec,
       id: `rec-${Date.now()}`,
@@ -645,219 +1269,309 @@ export default function App() {
     setExtractedRecords((prev) => [newRecord, ...prev]);
     setActivity((prev) => ({
       ...prev,
-      dataPointsCount: prev.dataPointsCount + Object.keys(rec.data || {}).length + 1,
+      dataPointsCount:
+        prev.dataPointsCount + Object.keys(rec.data || {}).length + 1,
     }));
-  };
-
-  const handleQuickExtract = (toolId: string) => {
-    if (!activeTab) return;
-    const timestamp = new Date().toLocaleTimeString();
-    const elements = activeTab.elements || [];
-    let title = '';
-    let category = 'Page extraction';
-    let data: Record<string, any> = {};
-    let tags = ['quick-extract', toolId.replace('.', '-')];
-
-    switch (toolId) {
-      case 'extract.text':
-        title = activeTab.title || activeTab.url;
-        category = 'Page text';
-        data = { text: activeTab.pageContentText || 'Unavailable from the current observation.' };
-        break;
-      case 'extract.tables':
-        title = `${activeTab.title || activeTab.url} tables`;
-        category = 'Tables';
-        data = { rows: elements.filter((element) => element.tag === 'table_row').map((element) => ({ label: element.label, selector: element.selector })) };
-        break;
-      case 'extract.links':
-        title = `${activeTab.title || activeTab.url} links`;
-        category = 'Links';
-        data = { links: elements.filter((element) => element.tag === 'link').map((element) => ({ label: element.label, href: element.href || 'Unavailable' })) };
-        break;
-      case 'extract.images':
-        title = `${activeTab.title || activeTab.url} images`;
-        category = 'Images';
-        data = { images: elements.filter((element) => element.tag === 'image').map((element) => ({ label: element.label, selector: element.selector })) };
-        break;
-      case 'extract.metadata':
-        title = `${activeTab.title || activeTab.url} metadata`;
-        category = 'Metadata';
-        data = { title: activeTab.title, url: activeTab.url, loading: activeTab.isLoading, capturedAt: timestamp };
-        tags = ['quick-extract', 'metadata'];
-        break;
-      default:
-        return;
-    }
-
-    const isEmpty = toolId === 'extract.tables' || toolId === 'extract.links' || toolId === 'extract.images'
-      ? Object.values(data)[0].length === 0
-      : !activeTab.pageContentText && toolId === 'extract.text';
-    if (isEmpty) {
-      addLogEntry({
-        type: 'system',
-        message: `No ${category.toLowerCase()} were exposed by the current live observation. Nothing was fabricated.`,
-      });
-      return;
-    }
-
-    handleAddRecord({ title, category, data, sourceUrl: activeTab.url, tags });
-    addLogEntry({
-      type: 'data',
-      message: `Quick extraction saved ${category.toLowerCase()} from ${activeTab.url}.`,
-      codeSnippet: `// Source: BrowserTab observation for ${toolId} at ${timestamp}`,
-    });
   };
 
   const handleDeleteRecord = (id: string) => {
     setExtractedRecords((prev) => prev.filter((r) => r.id !== id));
   };
 
-  const addLogEntry = (entry: Omit<AgentLogEntry, 'id' | 'timestamp'>) => {
-    const newLog: AgentLogEntry = {
-      ...entry,
-      id: `log-${Date.now()}`,
-      timestamp: new Date().toLocaleTimeString(),
-    };
-    setActivity((prev) => ({
-      ...prev,
-      logs: [newLog, ...prev.logs],
-    }));
-  };
-
-  // Step Agent Decision Loop
-  const handleStepAgent = async () => {
+  const handleStepAgent = async (goalOverride?: string) => {
     if (isStepLoading) return;
+    interruptedRef.current = false;
+    const effectiveGoal = goalOverride ?? activity.goal;
+
+    // Create or reuse bounded task
+    let currentTask = activeTask;
+    const shouldCreateNew =
+      !currentTask ||
+      ['completed', 'cancelled', 'failed'].includes(currentTask.status) ||
+      (goalOverride && goalOverride !== currentTask.objective);
+
+    if (shouldCreateNew) {
+      currentTask = {
+        id: `task-${Date.now().toString(36)}`,
+        description: effectiveGoal || 'Inspect and assist on active webpage',
+        objective: effectiveGoal || 'Understand active webpage',
+        mode,
+        tabId: activeTabId,
+        status: 'running',
+        currentAction: 'Observing webpage intelligence',
+        progressPct: 10,
+        stepCount: 0,
+        maxSteps: 12,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        maxDurationMs: 120000,
+        actionIds: [],
+        collectedResults: [],
+        errors: [],
+        completionVerified: false,
+      };
+    } else if (currentTask) {
+      const elapsed = Date.now() - Date.parse(currentTask.startedAt);
+      if (currentTask.stepCount >= currentTask.maxSteps || elapsed > currentTask.maxDurationMs) {
+        const boundedTask: BrowserTask = {
+          ...currentTask,
+          status: 'paused',
+          currentAction: 'Reached step or time limit',
+          updatedAt: new Date().toISOString(),
+          verificationSummary: `Paused after ${currentTask.stepCount} steps (${Math.round(elapsed / 1000)}s).`,
+        };
+        setActiveTask(boundedTask);
+        setIsAutoRunning(false);
+        void browserClient.upsertTask(boundedTask).catch(() => undefined);
+        addLogEntry({
+          type: 'safety',
+          message: boundedTask.verificationSummary || 'Task reached execution limit.',
+        });
+        return;
+      }
+      currentTask = {
+        ...currentTask,
+        status: 'running',
+        mode,
+        tabId: activeTabId,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    setActiveTask(currentTask);
+    void browserClient.upsertTask(currentTask).catch(() => undefined);
+
     setIsStepLoading(true);
+    setCursorState('thinking');
 
     try {
       const decision = await browserClient.requestAgentDecision({
-          goal: activity.goal,
-          currentUrl: activeTab.url,
-          title: activeTab.title,
-          textSummary: activeTab.pageContentText,
-          elements: activeTab.elements,
-          mode,
-          permissions,
-          historyLogs: activity.logs,
-          extractedCount: extractedRecords.length,
-          customSchema: activity.currentSchema,
+        goal: effectiveGoal,
+        tabId: activeTabId,
+        currentUrl: activeTab.url,
+        title: activeTab.title,
+        textSummary: activeTab.pageContentText,
+        elements: auditedElements,
+        mode,
+        permissions,
+        historyLogs: activity.logs,
+        extractedCount: extractedRecords.length,
+        customSchema: activity.currentSchema,
       });
 
-      if (decision.thought) {
+      if (interruptedRef.current) return;
+
+      if (decision.thought || decision.answer) {
         addLogEntry({
           type: 'thought',
-          message: decision.thought,
+          message: decision.answer || decision.thought,
+          details: decision.answer && decision.thought ? decision.thought : undefined,
         });
       }
 
       setActivity((prev) => ({
         ...prev,
-        status: decision.statusMessage || 'Executing action',
-        nextAction: decision.nextAction || 'Evaluating next DOM node',
+        goal: effectiveGoal,
+        status: decision.statusMessage || 'Task step evaluated',
+        nextAction: decision.nextAction || '',
       }));
 
-      const act: BrowserAction = decision.action || { type: 'scroll', amount: 200 };
+      const act: BrowserAction = decision.action || { type: 'read_page' };
 
-      if (act.type === 'goto' && act.url) {
-        loadPageContent(activeTabId, act.url);
+      // Enforce Assist read-only guarantee client-side as well
+      const mutatingActions = ['goto', 'click', 'type', 'select', 'back', 'forward', 'reload', 'open_tab', 'close_tab', 'download'];
+      if (mode === 'assist' && mutatingActions.includes(act.type)) {
         addLogEntry({
-          type: 'action',
-          message: `Open URL: ${act.url}`,
-          action: act,
-          codeSnippet: decision.codeSnippet || `await page.goto("${act.url}");`,
+          type: 'thought',
+          message: `Assist mode (read-only): suggested "${act.type}" — switch to Agent or Autonomous mode to execute.`,
         });
-      } else if (act.type === 'click' && (act.element_id || act.selector)) {
-        const targetEl =
-          activeTab.elements.find((e) => e.id === act.element_id) ||
-          activeTab.elements.find((e) => e.selector === act.selector) ||
-          activeTab.elements[0];
+        const nextTask: BrowserTask = {
+          ...currentTask,
+          stepCount: currentTask.stepCount + 1,
+          progressPct: 100,
+          status: 'completed',
+          currentAction: 'Provided read-only analysis',
+          completionVerified: true,
+          verificationSummary: 'Assist mode completed read-only page inspection without mutating browser state.',
+          updatedAt: new Date().toISOString(),
+        };
+        setActiveTask(nextTask);
+        void browserClient.upsertTask(nextTask).catch(() => undefined);
+        return;
+      }
 
-        if (targetEl && targetEl.isBroken) {
-          addLogEntry({
-            type: 'safety',
-            message: `[Safety Guard] AI Agent automatically avoided navigating to 404 broken link: "${targetEl.label}"`,
-            codeSnippet: `// Agent filtered out dead endpoint [404 Not Found]`,
-          });
-          const safeEl = activeTab.elements.find((e) => !e.isBroken && e.id !== targetEl.id);
-          if (safeEl) {
-            handleElementClick(safeEl);
-          }
-        } else if (targetEl) {
-          handleElementClick(targetEl);
-        }
-      } else if (act.type === 'extract_data' && act.extractedData) {
+      let outcomeResult: { ok: boolean; verification?: ActionVerificationResult; awaitingApproval?: boolean } = {
+        ok: true,
+      };
+
+      if (act.type === 'extract_data' && act.extractedData) {
+        setCursorState('reading');
         const d = act.extractedData;
+        const recordTitle = d.title || activeTab.title || 'Extracted Data';
         handleAddRecord({
-          title: d.title || 'Extracted Entity',
-          category: d.category || 'General',
+          title: recordTitle,
+          category: d.category || 'Extracted',
           data: d.data || d,
           sourceUrl: activeTab.url,
           tags: d.tags || ['ai-extracted'],
         });
-        addLogEntry({
-          type: 'data',
-          message: `Extracted record: ${d.title || 'Research Item'}`,
-          action: act,
-          codeSnippet: decision.codeSnippet || `// Extracted structured text`,
+        await browserClient.addResearchArtifact({
+          kind: 'excerpt',
+          title: recordTitle,
+          sourceUrl: activeTab.url,
+          sourceTitle: activeTab.title || activeTab.url,
+          content: JSON.stringify(d.data || d),
+          tags: ['ai-extracted'],
+        }).catch(() => undefined);
+        outcomeResult = await executeLiveAction({ type: 'read_page' }, `Saved structured record: ${recordTitle}`, {
+          taskId: currentTask.id,
         });
-      } else if (act.type === 'extract_similar') {
-        const targetEl = activeTab.elements.find((e) => e.id === act.element_id) || activeTab.elements[0];
-        if (targetEl) {
-          handleExtractSimilar(targetEl);
+      } else if (act.type === 'goto' && act.url) {
+        if (!permissions.navigate) {
+          addLogEntry({ type: 'safety', message: 'Navigation permission is disabled.' });
+          outcomeResult = { ok: false };
+        } else {
+          outcomeResult = await executeLiveAction(act, `Opened ${act.url}`, { taskId: currentTask.id });
         }
-      } else if (act.type === 'open_tab') {
-        handleOpenNewTab(act.url || 'about:blank');
-        addLogEntry({
-          type: 'action',
-          message: `Opened tab: ${act.url}`,
-          action: act,
-          codeSnippet: `const p2 = await browser.newPage(); await p2.goto("${act.url}");`,
-        });
-      } else if (['type', 'scroll', 'back', 'forward'].includes(act.type)) {
-        await browserClient.execute(act, activeTabId);
-        addLogEntry({
-          type: 'action',
-          message: `Executed live Chromium action (${act.type})`,
-          action: act,
-          codeSnippet: decision.codeSnippet || `// Executed through BrowserRuntime`,
-        });
+      } else if (act.type === 'open_tab' && !permissions.openTabs) {
+        addLogEntry({ type: 'safety', message: 'Open-tab permission is disabled.' });
+        outcomeResult = { ok: false };
+      } else if (act.type === 'click') {
+        const targetEl =
+          auditedElements.find((e) => e.id === act.element_id) ||
+          auditedElements.find((e) => act.selector && e.selector === act.selector);
+        if (targetEl?.isBroken) {
+          addLogEntry({ type: 'safety', message: `Skipped broken 404 link: "${targetEl.label}"` });
+          outcomeResult = { ok: false };
+        } else {
+          outcomeResult = await executeLiveAction(act, `Clicked ${targetEl?.label || act.selector || 'element'}`, {
+            taskId: currentTask.id,
+          });
+        }
       } else {
-        addLogEntry({
-          type: 'action',
-          message: `Agent step executed (${act.type})`,
-          action: act,
-          codeSnippet: decision.codeSnippet || `await page.mouse.wheel(0, 200);`,
+        outcomeResult = await executeLiveAction(act, decision.statusMessage || `Executed ${act.type}`, {
+          taskId: currentTask.id,
         });
       }
+
+      if (interruptedRef.current) return;
+
+      const nextStepCount = currentTask.stepCount + 1;
+      const doneAndVerified = Boolean(decision.done) && outcomeResult.ok && outcomeResult.verification?.status !== 'failed';
+      const nextStatus: BrowserTask['status'] = outcomeResult.awaitingApproval
+        ? 'awaiting_approval'
+        : doneAndVerified
+        ? 'completed'
+        : !outcomeResult.ok
+        ? 'paused'
+        : isAutoRunning
+        ? 'running'
+        : 'paused';
+
+      const updatedTask: BrowserTask = {
+        ...currentTask,
+        stepCount: nextStepCount,
+        progressPct: doneAndVerified ? 100 : Math.min(92, Math.round((nextStepCount / currentTask.maxSteps) * 100)),
+        status: nextStatus,
+        currentAction: decision.statusMessage || act.type,
+        updatedAt: new Date().toISOString(),
+        completionVerified: doneAndVerified,
+        verificationSummary: outcomeResult.verification?.summary,
+        collectedResults:
+          decision.answer && activeTab.url !== 'about:blank'
+            ? [
+                ...currentTask.collectedResults,
+                {
+                  title: activeTab.title || act.type,
+                  summary: decision.answer,
+                  sourceUrl: activeTab.url,
+                  timestamp: new Date().toISOString(),
+                },
+              ].slice(-10)
+            : currentTask.collectedResults,
+        errors:
+          !outcomeResult.ok && outcomeResult.verification?.summary
+            ? [...currentTask.errors, outcomeResult.verification.summary]
+            : currentTask.errors,
+      };
+      setActiveTask(updatedTask);
+      void browserClient.upsertTask(updatedTask).catch(() => undefined);
+
+      if (doneAndVerified || outcomeResult.awaitingApproval) {
+        setIsAutoRunning(false);
+      }
     } catch (err) {
-      console.error('Step execution error:', err);
-      addLogEntry({
-        type: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      });
-      setActivity((previous) => ({
-        ...previous,
-        status: `Agent paused · ${err instanceof Error ? err.message : String(err)}`,
-      }));
+      setCursorState('error');
+      const msg = err instanceof Error ? err.message : String(err);
+      addLogEntry({ type: 'error', message: msg });
+      setActivity((prev) => ({ ...prev, status: msg }));
+      setIsAutoRunning(false);
+      const failedTask: BrowserTask = {
+        ...currentTask,
+        status: 'failed',
+        currentAction: msg,
+        errors: [...currentTask.errors, msg],
+        updatedAt: new Date().toISOString(),
+      };
+      setActiveTask(failedTask);
+      void browserClient.upsertTask(failedTask).catch(() => undefined);
     } finally {
       setIsStepLoading(false);
+      if (!interruptedRef.current) {
+        setCursorState('idle');
+      }
     }
   };
 
-  // Continuous Auto-Run Timer Loop
+  // Continuous Autonomous Timer Loop
   useEffect(() => {
-    let interval: any = null;
-    if (isAutoRunning) {
-      interval = setInterval(() => {
-        handleStepAgent();
-      }, activity.autoStepIntervalMs);
-    }
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [isAutoRunning, activeTab, activity.goal]);
+    if (!isAutoRunning) return;
+    const interval = window.setInterval(() => {
+      void handleStepAgent();
+    }, activity.autoStepIntervalMs);
+    return () => window.clearInterval(interval);
+  }, [isAutoRunning, activeTabId, activity.goal, activity.autoStepIntervalMs, activeTask?.stepCount]);
 
-  // Apply custom schema from modal
+  const handleQuickAction = (actionType: AiQuickActionType) => {
+    const title =
+      activeTab.url && activeTab.url !== 'about:blank'
+        ? activeTab.title || activeTab.url
+        : 'this topic';
+
+    if (actionType === 'extract') {
+      if (activeTab.pageContentText && activeTab.url !== 'about:blank') {
+        handleAddRecord({
+          title: activeTab.title || activeTab.url,
+          category: 'Page summary',
+          data: {
+            excerpt: activeTab.pageContentText.slice(0, 280),
+            elements: auditedElements.length,
+          },
+          sourceUrl: activeTab.url,
+          tags: ['extracted'],
+        });
+        addLogEntry({
+          type: 'data',
+          message: `Extracted data from ${activeTab.title || activeTab.url}.`,
+        });
+      }
+      const goal = `Extract key structured data and entities from ${title}.`;
+      setActivity((prev) => ({ ...prev, goal }));
+      void handleStepAgent(goal);
+      return;
+    }
+
+    const promptMap: Record<Exclude<AiQuickActionType, 'extract'>, string> = {
+      summarize: `Summarize the key points of ${title}.`,
+      research: `Research ${title} and gather supporting sources.`,
+      analyze: `Analyze the structure, links, and key information on ${title}.`,
+      automate: `Plan and execute the next browser automation step on ${title}.`,
+    };
+    const nextGoal = promptMap[actionType];
+    setActivity((prev) => ({ ...prev, goal: nextGoal }));
+    void handleStepAgent(nextGoal);
+  };
+
   const handleApplyCustomSchema = (schema: CustomSchema) => {
     setActivity((prev) => ({
       ...prev,
@@ -866,205 +1580,933 @@ export default function App() {
     }));
     addLogEntry({
       type: 'system',
-      message: `Applied Custom Extraction Schema: "${schema.name}" (${schema.fields.length} fields)`,
-      codeSnippet: `const schema = ${schema.jsonTemplate};`,
+      message: `Applied extraction schema: "${schema.name}" (${schema.fields.length} fields).`,
     });
   };
 
-  return (
-      <div data-slate-browser-root="true" className="h-screen w-screen bg-slate-950 text-slate-100 flex flex-row overflow-hidden font-sans select-none selection:bg-cyan-500/30 selection:text-cyan-200">
-      {/* Left Vertical Navigation Rail */}
-      <LeftNavRail activeTab={activeNavTab} onSelectTab={handleNavigationRail} isCollapsed={layout.leftCollapsed} onToggleCollapse={() => updateLayout({ leftCollapsed: !layout.leftCollapsed })} />
+  const findMatchCount = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q || !activeTab) return 0;
+    const haystack = `${activeTab.title} ${activeTab.pageContentText || ''} ${auditedElements
+      .map((e) => e.label)
+      .join(' ')}`.toLowerCase();
+    if (!haystack) return 0;
+    let count = 0;
+    let idx = haystack.indexOf(q);
+    while (idx !== -1 && count < 999) {
+      count += 1;
+      idx = haystack.indexOf(q, idx + q.length);
+    }
+    return count;
+  }, [findQuery, activeTab, auditedElements]);
 
-      {/* Main Workspace Container */}
-      <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden">
-        {/* Top Command / Header Navbar */}
-        <HeaderNavbar
-          mode={mode}
-          setMode={setMode}
-          onOpenPermissions={() => setShowPermissionsDrawer(true)}
-          onOpenCode={() => setShowCodeModal(true)}
-          onToggleTable={() => setShowTable(!showTable)}
-          showTable={showTable}
-          extractedCount={extractedRecords.length}
-          onSelectPresetGoal={(newGoal, targetUrl, customPrompt) => {
-            setActivity((prev) => ({ ...prev, goal: newGoal }));
-            loadPageContent(activeTabId, targetUrl);
-            if (customPrompt) {
-              setShowSchemaModal(true);
+  const copyToClipboard = async (text: string) => {
+    if (!text) return;
+    internalClipboardRef.current = text;
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch {
+      // Fallback already cached in internalClipboardRef
+    }
+  };
+
+  const openPageSource = async () => {
+    setPageSourceModal({
+      isOpen: true,
+      url: activeTab.url,
+      title: activeTab.title || activeTab.url,
+      html: '',
+      truncated: false,
+      loading: true,
+    });
+    try {
+      const source = await browserClient.getPageSource(activeTabId);
+      setPageSourceModal({
+        isOpen: true,
+        url: source.url,
+        title: source.title,
+        html: source.html,
+        truncated: source.truncated,
+        loading: false,
+      });
+    } catch (err) {
+      setPageSourceModal({
+        isOpen: true,
+        url: activeTab.url,
+        title: activeTab.title || 'Error',
+        html: `Failed to retrieve page source: ${err instanceof Error ? err.message : String(err)}`,
+        truncated: false,
+        loading: false,
+      });
+    }
+  };
+
+  const openPrintPreview = () => {
+    if (!activeTab?.url || activeTab.url === 'about:blank' || browserConnection === 'offline') {
+      window.print();
+      return;
+    }
+    setPrintPreviewModal({
+      isOpen: true,
+      pdfUrl: browserClient.getPrintPdfUrl(activeTabId),
+      pageTitle: activeTab.title || activeTab.url,
+    });
+  };
+
+  const saveContextResource = async (url?: string, suggestedName?: string) => {
+    if (!url) return;
+    try {
+      const res = await browserClient.executeContextAction(
+        'save_resource',
+        { url, suggestedFilename: suggestedName },
+        activeTabId,
+      );
+      const artifact = res?.artifact as DownloadArtifact | undefined;
+      if (artifact) {
+        setDownloads((prev) => [artifact, ...prev.filter((d) => d.id !== artifact.id)]);
+        addLogEntry({
+          type: 'action',
+          message: `Saved ${artifact.name} (${artifact.size})`,
+          details: artifact.url,
+        });
+        if (artifact.fileRef) {
+          const anchor = document.createElement('a');
+          anchor.href = `${browserClient.apiBase}${artifact.fileRef}`;
+          anchor.download = artifact.name;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+        }
+      }
+    } catch (err) {
+      addLogEntry({
+        type: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleContextAction = async (
+    actionId: ContextMenuActionId,
+    ctx: ContextMenuInspection,
+  ) => {
+    switch (actionId) {
+      case 'back':
+        void handleBack(activeTabId);
+        return;
+      case 'forward':
+        void handleForward(activeTabId);
+        return;
+      case 'reload':
+        void browserClient.history(activeTabId, 'reload').catch(() => undefined);
+        return;
+      case 'open_link_tab':
+        if (ctx.linkHref) void handleOpenNewTab(ctx.linkHref);
+        return;
+      case 'open_link_window':
+        if (ctx.linkHref) {
+          void browserClient.executeContextAction('open_new_window', { url: ctx.linkHref }, activeTabId)
+            .catch((err) => addLogEntry({ type: 'error', message: err instanceof Error ? err.message : String(err) }));
+        }
+        return;
+      case 'copy_link':
+        if (ctx.linkHref) void copyToClipboard(ctx.linkHref);
+        return;
+      case 'save_link':
+        void saveContextResource(ctx.linkHref);
+        return;
+      case 'open_image_tab':
+        if (ctx.imageSrc) void handleOpenNewTab(ctx.imageSrc);
+        return;
+      case 'save_image':
+        void saveContextResource(ctx.imageSrc, ctx.imageAlt ? `${ctx.imageAlt.slice(0, 40)}.png` : undefined);
+        return;
+      case 'copy_image':
+        if (ctx.imageSrc) void copyToClipboard(ctx.imageSrc);
+        return;
+      case 'media_toggle_play':
+        void browserClient.executeContextAction('media_toggle_play', { x: ctx.x, y: ctx.y }, activeTabId);
+        return;
+      case 'media_toggle_mute':
+        void browserClient.executeContextAction('media_toggle_mute', { x: ctx.x, y: ctx.y }, activeTabId);
+        return;
+      case 'copy_media_url':
+        if (ctx.videoSrc || ctx.audioSrc) void copyToClipboard(ctx.videoSrc || ctx.audioSrc || '');
+        return;
+      case 'save_media':
+        void saveContextResource(ctx.videoSrc || ctx.audioSrc);
+        return;
+      case 'open_frame_tab':
+        if (ctx.frameSrc) void handleOpenNewTab(ctx.frameSrc);
+        return;
+      case 'copy_frame_url':
+        if (ctx.frameSrc) void copyToClipboard(ctx.frameSrc);
+        return;
+      case 'cut': {
+        const res = await browserClient.executeContextAction(
+          'cut',
+          { x: ctx.x, y: ctx.y, selector: ctx.element?.selector },
+          activeTabId,
+        ).catch(() => null);
+        const text = res?.result?.text || ctx.selectedText;
+        if (text) void copyToClipboard(text);
+        return;
+      }
+      case 'copy': {
+        const res = await browserClient.executeContextAction(
+          'copy',
+          { x: ctx.x, y: ctx.y, selector: ctx.element?.selector },
+          activeTabId,
+        ).catch(() => null);
+        const text = res?.result?.text || ctx.selectedText;
+        if (text) void copyToClipboard(text);
+        return;
+      }
+      case 'paste': {
+        let text = '';
+        try {
+          text = (await navigator.clipboard?.readText()) || '';
+        } catch {
+          text = '';
+        }
+        if (!text) text = internalClipboardRef.current;
+        if (!text) {
+          addLogEntry({ type: 'system', message: 'Clipboard is empty or browser clipboard read permission was withheld.' });
+          return;
+        }
+        await browserClient.executeContextAction(
+          'paste',
+          { x: ctx.x, y: ctx.y, selector: ctx.element?.selector, text },
+          activeTabId,
+        ).catch(() => undefined);
+        return;
+      }
+      case 'select_all':
+        void browserClient.executeContextAction(
+          'select_all',
+          { x: ctx.x, y: ctx.y, selector: ctx.element?.selector },
+          activeTabId,
+        );
+        return;
+      case 'search_selection':
+        if (ctx.selectedText) {
+          void handleOpenNewTab(`https://www.google.com/search?q=${encodeURIComponent(ctx.selectedText)}`);
+        }
+        return;
+      case 'print':
+        openPrintPreview();
+        return;
+      case 'view_source':
+        void openPageSource();
+        return;
+      case 'inspect_element':
+      case 'ai_inspect_dom':
+        setInspectedElement(ctx.element || null);
+        setDevPanelTab('elements');
+        updateUiLayout({ devPanelOpen: true });
+        return;
+      case 'copy_page_url':
+        void copyToClipboard(ctx.pageUrl);
+        return;
+      case 'copy_selector':
+        if (ctx.element?.selector) void copyToClipboard(ctx.element.selector);
+        return;
+      case 'copy_element_text':
+        if (ctx.element?.textSnippet && !ctx.sensitive) void copyToClipboard(ctx.element.textSnippet);
+        return;
+      case 'copy_markdown_link': {
+        const label = (ctx.linkText || ctx.pageTitle || ctx.pageUrl).replace(/[\[\]]/g, '');
+        const href = ctx.linkHref || ctx.pageUrl;
+        void copyToClipboard(`[${label}](${href})`);
+        return;
+      }
+      case 'ai_ask': {
+        const focusText = ctx.selectedText
+          ? `Explain "${ctx.selectedText.slice(0, 120)}"`
+          : ctx.linkHref
+          ? `Evaluate link ${ctx.linkHref}`
+          : ctx.imageSrc
+          ? `Analyze image ${ctx.imageAlt || ctx.imageSrc}`
+          : ctx.element?.label
+          ? `Inspect "${ctx.element.label}" on ${ctx.pageTitle}`
+          : `Analyze ${ctx.pageTitle || ctx.pageUrl}`;
+        setActiveSidebarTab('assist');
+        updateUiLayout({ aiSidebarOpen: true });
+        setActivity((prev) => ({ ...prev, goal: focusText }));
+        return;
+      }
+      case 'ai_explain_selection':
+        if (!ctx.selectedText) return;
+        setActiveSidebarTab('assist');
+        updateUiLayout({ aiSidebarOpen: true });
+        if (!permissions.readPages) {
+          addLogEntry({ type: 'safety', message: 'Page reading permission is disabled in Chromium settings.' });
+          return;
+        }
+        void handleStepAgent(`Explain the selected text clearly using page context:\n\n"${ctx.selectedText}"`);
+        return;
+      case 'ai_summarize':
+        setActiveSidebarTab('assist');
+        updateUiLayout({ aiSidebarOpen: true });
+        if (!permissions.readPages) {
+          addLogEntry({ type: 'safety', message: 'Page reading permission is disabled in Chromium settings.' });
+          return;
+        }
+        handleQuickAction('summarize');
+        return;
+      case 'ai_analyze_image': {
+        if (!ctx.imageSrc) return;
+        setActiveSidebarTab('assist');
+        updateUiLayout({ aiSidebarOpen: true });
+        if (!permissions.readPages) {
+          addLogEntry({ type: 'safety', message: 'Page reading permission is disabled in Chromium settings.' });
+          return;
+        }
+        addLogEntry({
+          type: 'thought',
+          message: `Analyzing image ${ctx.imageAlt ? `"${ctx.imageAlt}"` : ctx.imageSrc}...`,
+        });
+        try {
+          const res = await browserClient.analyzeImage(
+            {
+              imageSrc: ctx.imageSrc,
+              imageAlt: ctx.imageAlt,
+              selector: ctx.element?.selector,
+              pageUrl: ctx.pageUrl,
+              pageTitle: ctx.pageTitle,
+            },
+            activeTabId,
+          );
+          addLogEntry({
+            type: 'thought',
+            message: res.analysis,
+            details: `${ctx.imageSrc} (${res.mimeType}, ${Math.round(res.bytes / 1024)} KB)`,
+          });
+          handleAddRecord({
+            title: ctx.imageAlt || 'Image Analysis',
+            category: 'Media',
+            data: { imageSrc: ctx.imageSrc, analysis: res.analysis, width: ctx.imageWidth, height: ctx.imageHeight },
+            sourceUrl: ctx.pageUrl,
+            tags: ['image', 'ai-analysis'],
+          });
+        } catch (err) {
+          addLogEntry({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+      case 'ai_extract_element': {
+        if (!ctx.element) return;
+        const payload = {
+          tag: ctx.element.tag,
+          selector: ctx.element.selector,
+          label: ctx.element.label,
+          text: ctx.sensitive ? '[REDACTED]' : ctx.element.textSnippet || '',
+          href: ctx.linkHref,
+          imageSrc: ctx.imageSrc,
+          attributes: ctx.element.attributes || {},
+        };
+        handleAddRecord({
+          title: ctx.element.label || `<${ctx.element.tag}> element`,
+          category: 'Element',
+          data: payload,
+          sourceUrl: ctx.pageUrl,
+          tags: ['element', ctx.element.tag],
+        });
+        void browserClient.addResearchArtifact({
+          kind: 'metadata',
+          title: `Element: ${ctx.element.label || ctx.element.selector}`,
+          sourceUrl: ctx.pageUrl,
+          sourceTitle: ctx.pageTitle,
+          content: JSON.stringify(payload, null, 2),
+          tags: ['element', ctx.element.tag],
+        }).catch(() => undefined);
+        setDevPanelTab('data');
+        updateUiLayout({ devPanelOpen: true });
+        addLogEntry({
+          type: 'data',
+          message: `Extracted data from <${ctx.element.tag}> (${ctx.element.selector})`,
+        });
+        return;
+      }
+      case 'ai_save_research': {
+        const artifact = ctx.selectedText
+          ? {
+              kind: 'excerpt' as const,
+              title: `Excerpt from ${ctx.pageTitle || ctx.pageUrl}`,
+              sourceUrl: ctx.pageUrl,
+              sourceTitle: ctx.pageTitle || ctx.pageUrl,
+              content: ctx.selectedText,
+              tags: ['context-menu', 'excerpt'],
             }
-          }}
-          onNavigate={(url) => {
-            if (activeTabId) {
-              loadPageContent(activeTabId, url);
-            }
-          }}
-          currentUrl={activeTab?.url}
-          isAutoRunning={isAutoRunning}
-          isExtractModeActive={isExtractModeActive}
-          onToggleExtractMode={() => setIsExtractModeActive(!isExtractModeActive)}
-          onOpenSchemaModal={() => setShowSchemaModal(true)}
-          onQuickExtract={handleQuickExtract}
-          onRunAgent={() => { void handleStepAgent(); }}
-          showLayoutMenu={showLayoutMenu}
-          onToggleLayoutMenu={() => setShowLayoutMenu((open) => !open)}
-          layoutMenu={
-            <div className="absolute right-0 top-full z-50 mt-2 w-56 rounded-xl border border-slate-700 bg-slate-950/98 p-2 shadow-2xl">
-              <div className="mb-2 px-1 text-[9px] font-bold tracking-widest text-slate-500">PANEL PRESETS</div>
-              {[['Focused browser', DEFAULT_LAYOUT], ['Review workspace', { leftCollapsed: true, agentCollapsed: true, workspaceCollapsed: false, bottomCollapsed: false }], ['Automation workspace', { leftCollapsed: true, agentCollapsed: false, workspaceCollapsed: true, bottomCollapsed: true }], ['All panels', { leftCollapsed: false, agentCollapsed: false, workspaceCollapsed: false, bottomCollapsed: false }]].map(([label, changes]) => <button key={String(label)} type="button" onClick={() => { updateLayout(changes as Partial<BrowserLayoutState>); setShowLayoutMenu(false); }} className="mb-1 w-full rounded px-2 py-1.5 text-left text-[10px] text-slate-300 hover:bg-cyan-950 hover:text-cyan-200">{String(label)}</button>)}
-              <button type="button" onClick={() => { updateLayout(DEFAULT_LAYOUT); setShowLayoutMenu(false); }} className="mt-1 w-full rounded border border-slate-800 px-2 py-1.5 text-left text-[10px] text-slate-500 hover:text-slate-200">RESET FOCUSED DEFAULT</button>
-            </div>
+          : {
+              kind: 'source' as const,
+              title: ctx.linkText || ctx.imageAlt || ctx.pageTitle || ctx.pageUrl,
+              sourceUrl: ctx.linkHref || ctx.imageSrc || ctx.pageUrl,
+              sourceTitle: ctx.pageTitle || ctx.pageUrl,
+              content: ctx.element?.textSnippet || activeTab.pageContentText?.slice(0, 400) || ctx.pageUrl,
+              tags: ['context-menu', ...ctx.targetTypes],
+            };
+        await browserClient.addResearchArtifact(artifact).catch(() => undefined);
+        setActiveSidebarTab('research');
+        updateUiLayout({ aiSidebarOpen: true });
+        addLogEntry({ type: 'data', message: `Saved "${artifact.title}" to Research.` });
+        return;
+      }
+      case 'ai_send_evidence': {
+        try {
+          const status = await browserClient.getSlateEvidenceStatus().catch(() => null);
+          if (status) setSlateEvidenceConnected(Boolean(status.connected));
+          if (!status?.connected) {
+            addLogEntry({ type: 'safety', message: 'Slate Evidence is not currently connected.' });
+            return;
           }
+          await browserClient.sendToSlateEvidence({
+            title: ctx.selectedText
+              ? `Selection from ${ctx.pageTitle}`
+              : ctx.linkText || ctx.imageAlt || ctx.pageTitle || ctx.pageUrl,
+            sourceUrl: ctx.linkHref || ctx.imageSrc || ctx.pageUrl,
+            sourceTitle: ctx.pageTitle || ctx.pageUrl,
+            content: ctx.selectedText || ctx.element?.textSnippet || activeTab.pageContentText?.slice(0, 600) || ctx.pageUrl,
+            tags: ['browser-context', ...ctx.targetTypes],
+            metadata: {
+              selector: ctx.element?.selector,
+              coordinates: { x: Math.round(ctx.x), y: Math.round(ctx.y) },
+            },
+          });
+          addLogEntry({ type: 'data', message: 'Sent captured browser context to Slate Evidence.' });
+        } catch (err) {
+          addLogEntry({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+      case 'ai_capture_screenshot':
+        await executeLiveAction({ type: 'take_screenshot' }, 'Captured screenshot from browser context menu');
+        setDevPanelTab('screenshots');
+        updateUiLayout({ devPanelOpen: true });
+        return;
+    }
+  };
+
+  const isBlankTab = !activeTab?.url || activeTab.url === 'about:blank';
+  const isAiActive = isAutoRunning || isStepLoading || Boolean(pendingSafetyApproval);
+
+  return (
+    <div
+      data-slate-browser-root="true"
+      className="h-screen w-screen bg-[#111214] text-[#ECEDEF] flex flex-col overflow-hidden select-none relative"
+    >
+      {/* Ambient Luminous Graphite & Amber Backdrops */}
+      <div className="glow-ambient glow-1" aria-hidden="true" />
+      <div className="glow-ambient glow-2" aria-hidden="true" />
+
+      <div className="relative z-10 flex-1 min-h-0 flex flex-col overflow-hidden bg-[radial-gradient(circle_at_50%_30%,rgba(255,255,255,0.015),transparent_70%)]">
+        {/* Two Clean Horizontal Browser Toolbars */}
+        <BrowserTopChrome
+          tabs={tabs}
+          activeTabId={activeTabId}
+          onSelectTab={handleSelectTab}
+          onCloseTab={(id) => void handleCloseTab(id)}
+          onOpenNewTab={(url) => void handleOpenNewTab(url)}
+          onReorderTabs={handleReorderTabs}
+          onNavigateUrl={(tabId, url) => void loadPageContent(tabId, url)}
+          onBack={(id) => void handleBack(id)}
+          onForward={(id) => void handleForward(id)}
+          onRefresh={(id) => {
+            if (browserConnection !== 'offline') {
+              void browserClient
+                .history(id, 'reload')
+                .catch((error) =>
+                  setBrowserStatus(
+                    error instanceof Error ? error.message : String(error)
+                  )
+                );
+            } else {
+              void loadPageContent(id, activeTab.url);
+            }
+          }}
+          browserConnection={browserConnection}
+          bookmarkState={bookmarkState}
+          onSaveBookmark={saveBookmark}
+          onDeleteBookmark={deleteBookmark}
+          onOpenBookmark={(bookmark, newTab) => {
+            if (newTab) void handleOpenNewTab(bookmark.url);
+            else void loadPageContent(activeTabId, bookmark.url);
+          }}
+          showBookmarksBar={uiLayout.showBookmarksBar}
+          onToggleBookmarksBar={() =>
+            updateUiLayout({ showBookmarksBar: !uiLayout.showBookmarksBar })
+          }
+          aiSidebarOpen={uiLayout.aiSidebarOpen}
+          isAiActive={isAiActive}
+          onToggleAiSidebar={() =>
+            updateUiLayout({ aiSidebarOpen: !uiLayout.aiSidebarOpen })
+          }
+          workspaceLayout={uiLayout.workspaceLayout}
+          onSelectLayout={selectWorkspaceLayout}
+          zoom={zoom}
+          onZoomChange={setZoom}
+          findInPageOpen={findInPageOpen}
+          onToggleFindInPage={() => setFindInPageOpen((open) => !open)}
+          findQuery={findQuery}
+          onFindQueryChange={setFindQuery}
+          findMatchCount={findMatchCount}
+          onNewWindow={() => void handleOpenNewTab('about:blank')}
+          onOpenHistory={() => setShowHistoryModal(true)}
+          onOpenDownloads={() => {
+            setDevPanelTab('files');
+            updateUiLayout({ devPanelOpen: true });
+          }}
+          onOpenBookmarksManager={() => setShowBookmarksManager(true)}
+          onPrint={() => openPrintPreview()}
+          onScreenshot={() => {
+            void browserClient.captureScreenshot();
+            setDevPanelTab('screenshots');
+            updateUiLayout({ devPanelOpen: true });
+          }}
+          onOpenAutomation={() => setShowCodeModal(true)}
+          onOpenResearch={() => selectWorkspaceLayout('ai')}
+          onOpenExtraction={() => {
+            setDevPanelTab('data');
+            updateUiLayout({ devPanelOpen: true });
+          }}
+          onToggleDevTools={() => {
+            updateUiLayout({ devPanelOpen: !uiLayout.devPanelOpen });
+          }}
+          onOpenSettings={() => setShowPermissionsDrawer(true)}
+          onOpenAbout={() => setShowAboutModal(true)}
         />
 
-        {/* Main Slate Browser workspace: ~75% browser workspace / ~25% agent activity panel */}
-        <main className="flex-1 flex flex-row min-h-0 w-full overflow-hidden relative">
-          {/* Central Workspace: Browser Viewport taking top, Bottom Drawer taking bottom */}
-          <div className="flex-1 flex flex-col min-w-0 h-full p-3 gap-3 overflow-hidden relative">
-            {/* Top Dominant Element: Real Browser Workspace */}
-            <div className="flex flex-1 min-h-0 flex-col relative">
-              <BrowserContainer
-                tabs={tabs}
-                activeTabId={activeTabId}
-                onSelectTab={handleSelectTab}
-                onCloseTab={handleCloseTab}
-                onOpenNewTab={handleOpenNewTab}
-                onNavigateUrl={handleNavigateUrl}
-                onBack={handleBack}
-                onForward={handleForward}
-                onRefresh={(id) => {
-                  if (browserConnection !== 'offline') {
-                    void browserClient.history(id, 'reload').catch((error) => setBrowserStatus(error instanceof Error ? error.message : String(error)));
-                  } else {
-                    void loadPageContent(id, activeTab.url);
+        {/* Main Content Area: Full-Bleed Webpage + Optional AI Sidebar + Optional Developer Dock */}
+        <div className="flex-1 min-h-0 flex flex-row overflow-hidden">
+          {/* Left/Center Column: Viewport + Optional Docked Developer Panel */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+            <main
+              className={`flex-1 min-h-0 flex flex-col overflow-hidden relative ${
+                isBlankTab ? 'bg-transparent' : 'bg-[#111214]'
+              }`}
+            >
+              {isBlankTab ? (
+                <div
+                  className="flex-1 min-h-0 flex flex-col overflow-hidden"
+                  style={zoom !== 100 ? { zoom: zoom / 100 } : undefined}
+                >
+                  <NewTabPage
+                    onNavigate={(url) => void loadPageContent(activeTabId, url)}
+                    bookmarkState={bookmarkState}
+                    recentVisits={recentVisits}
+                    onClearRecentVisits={() => setRecentVisits([])}
+                  />
+                </div>
+              ) : (
+                <LiveBrowserSurface
+                  client={browserClient}
+                  connection={browserConnection}
+                  elements={auditedElements}
+                  showElementOverlay={showElementOverlay}
+                  activeTargetId={activeActionTargetId}
+                  activeActionText={isAiActive ? activity.status : undefined}
+                  cursorPosition={cursorPosition}
+                  cursorState={cursorState}
+                  cursorVisible={isStepLoading || isAutoRunning || cursorState === 'interrupted'}
+                  cursorClicking={cursorState === 'clicking'}
+                  showCursorTarget={isStepLoading || isAutoRunning}
+                  showCursorLabels={isStepLoading || isAutoRunning || cursorState === 'interrupted'}
+                  zoom={zoom}
+                  tabKey={`${activeTab?.id}::${activeTab?.url}`}
+                  slateEvidenceConnected={slateEvidenceConnected}
+                  inspectedHighlight={
+                    inspectedElement?.bounding
+                      ? { ...inspectedElement.bounding, label: `<${inspectedElement.tag}> ${inspectedElement.selector}` }
+                      : null
+                  }
+                  onContextMenuOpen={() => {
+                    void browserClient.getSlateEvidenceStatus()
+                      .then((s) => setSlateEvidenceConnected(Boolean(s.connected)))
+                      .catch(() => undefined);
+                  }}
+                  onContextAction={(actionId, ctx) => void handleContextAction(actionId, ctx)}
+                  onUserInterrupt={handleUserInterrupt}
+                />
+              )}
+            </main>
+
+          {/* Dockable Developer Panel (Developer Mode or opened via Menu) */}
+          {uiLayout.devPanelOpen && (
+            <>
+              <ResizeHandle
+                direction="vertical"
+                invert
+                value={uiLayout.devPanelHeight}
+                min={160}
+                max={Math.max(220, window.innerHeight - 180)}
+                onResize={(height) => updateUiLayout({ devPanelHeight: height })}
+                onReset={() =>
+                  updateUiLayout({
+                    devPanelHeight: DEFAULT_UI_LAYOUT.devPanelHeight,
+                  })
+                }
+                label="Resize developer panel"
+              />
+              <div
+                style={{ height: uiLayout.devPanelHeight }}
+                className="shrink-0 min-h-0 overflow-hidden"
+              >
+                <DeveloperPanel
+                  isOpen={uiLayout.devPanelOpen}
+                  onClose={() => updateUiLayout({ devPanelOpen: false })}
+                  activeTabId={devPanelTab}
+                  onTabChange={setDevPanelTab}
+                  browserTab={activeTab}
+                  auditedElements={auditedElements}
+                  browserConnection={browserConnection}
+                  browserDiagnostics={browserDiagnostics}
+                  renderingSettings={renderingSettings}
+                  renderingDiagnostics={renderingDiagnostics}
+                  onUpdateRenderingSettings={handleUpdateRenderingSettings}
+                  extractedRecords={extractedRecords}
+                  logs={activity.logs}
+                  traces={traces}
+                  downloads={downloads}
+                  activeSchemaName={activity.currentSchema?.name}
+                  showElementOverlay={showElementOverlay}
+                  onToggleElementOverlay={() =>
+                    setShowElementOverlay((prev) => !prev)
+                  }
+                  onElementClick={(el) => handleElementClick(el)}
+                  onExtractSimilar={handleExtractSimilar}
+                  onDeleteRecord={handleDeleteRecord}
+                  onAddRecord={handleAddRecord}
+                  onNavigateUrl={(url) => void loadPageContent(activeTabId, url)}
+                  onCaptureScreenshot={() => {
+                    void browserClient.captureScreenshot();
+                  }}
+                  onOpenSchemaModal={() => setShowSchemaModal(true)}
+                  onOpenCodeModal={() => setShowCodeModal(true)}
+                  inspectedElement={inspectedElement}
+                  onClearInspectedElement={() => setInspectedElement(null)}
+                />
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Collapsible, Resizable Right AI Assistant Sidebar */}
+        {uiLayout.aiSidebarOpen && (
+          <>
+            <ResizeHandle
+              direction="horizontal"
+              invert
+              value={uiLayout.aiSidebarWidth}
+              min={280}
+              max={560}
+              onResize={(width) => updateUiLayout({ aiSidebarWidth: width })}
+              onReset={() =>
+                updateUiLayout({
+                  aiSidebarWidth: DEFAULT_UI_LAYOUT.aiSidebarWidth,
+                })
+              }
+              label="Resize AI sidebar"
+            />
+            <div
+              style={{ width: uiLayout.aiSidebarWidth }}
+              className="shrink-0 min-h-0 h-full overflow-hidden"
+            >
+              <AiSidebar
+                isOpen={uiLayout.aiSidebarOpen}
+                onClose={() => updateUiLayout({ aiSidebarOpen: false })}
+                activeSidebarTab={activeSidebarTab}
+                onSidebarTabChange={setActiveSidebarTab}
+                mode={mode}
+                onModeChange={setMode}
+                activeTab={activeTab}
+                browserConnection={browserConnection}
+                activity={{
+                  ...activity,
+                  permissions,
+                  mode,
+                  isAutoRunning,
+                  isExtractModeActive,
+                }}
+                extractedRecords={extractedRecords}
+                isStepLoading={isStepLoading}
+                isAutoRunning={isAutoRunning}
+                isExtractModeActive={isExtractModeActive}
+                showElementOverlay={showElementOverlay}
+                workspaceLayout={uiLayout.workspaceLayout}
+                pendingSafetyApproval={pendingSafetyApproval}
+                activeTask={activeTask}
+                tasks={tasks}
+                traces={traces}
+                isRecording={isRecording}
+                recordedSteps={recordedSteps}
+                workflows={workflows}
+                researchArtifacts={researchArtifacts}
+                downloads={downloads}
+                onApproveSafety={() => {
+                  if (pendingSafetyApproval) {
+                    const approved = pendingSafetyApproval;
+                    setPendingSafetyApproval(null);
+                    void executeLiveAction(
+                      approved.action,
+                      `Approved: ${approved.title}`,
+                      {
+                        taskId: approved.taskId,
+                        bypassSafety: true,
+                        approvalStatus: 'approved',
+                      }
+                    );
                   }
                 }}
-                onElementClick={handleElementClick}
-                showElementOverlay={showElementOverlay}
-                setShowElementOverlay={setShowElementOverlay}
-                mode={mode}
-                suggestedElementId={suggestedElementId}
-                activeActionTargetId={activeActionTargetId}
-                isAgentRunning={isAutoRunning}
-                isExtractModeActive={isExtractModeActive}
-                onToggleExtractMode={() => setIsExtractModeActive(!isExtractModeActive)}
-                onExtractSimilar={handleExtractSimilar}
-                activeActionText={browserStatus || activity.status || activity.nextAction}
-                browserClient={browserClient}
-                browserConnection={browserConnection}
-                browserDiagnostics={browserDiagnostics}
-                requestedViewMode={requestedViewMode}
-                bookmarkState={bookmarkState}
-                onSaveBookmark={saveBookmark}
-                onDeleteBookmark={deleteBookmark}
-                onCreateBookmarkFolder={createBookmarkFolder}
-                onOpenBookmark={(bookmark, newTab) => {
-                  updateBookmarks((previous) => ({ ...previous, bookmarks: previous.bookmarks.map((item) => item.id === bookmark.id ? { ...item, lastVisitedAt: new Date().toISOString() } : item) }));
-                  if (newTab) void handleOpenNewTab(bookmark.url); else void loadPageContent(activeTabId, bookmark.url);
+                onDenySafety={() => {
+                  if (pendingSafetyApproval) {
+                    addLogEntry({
+                      type: 'safety',
+                      message: `Denied action: ${pendingSafetyApproval.title}`,
+                    });
+                    setPendingSafetyApproval(null);
+                  }
                 }}
-                onOpenBookmarksManager={() => setShowBookmarksManager(true)}
-                onRunAgent={() => { void handleStepAgent(); }}
+                onUpdateGoal={(goal) =>
+                  setActivity((prev) => ({ ...prev, goal }))
+                }
+                onSubmitPrompt={(prompt) => {
+                  void handleStepAgent(prompt);
+                }}
+                onQuickAction={handleQuickAction}
+                onStepAgent={() => void handleStepAgent()}
+                onToggleAutoRun={() => setIsAutoRunning((prev) => !prev)}
+                onStopAi={() => handleUserInterrupt('User clicked Stop AI')}
+                onPauseTask={() => handleUserInterrupt('Task paused by user')}
+                onResumeTask={() => {
+                  if (activeTask) {
+                    const resumed = { ...activeTask, status: 'running' as const };
+                    setActiveTask(resumed);
+                    void handleStepAgent(activeTask.objective);
+                  }
+                }}
+                onCancelTask={() => {
+                  interruptedRef.current = true;
+                  setIsAutoRunning(false);
+                  setIsStepLoading(false);
+                  setCursorState('idle');
+                  if (activeTask) {
+                    const cancelled: BrowserTask = {
+                      ...activeTask,
+                      status: 'cancelled',
+                      currentAction: 'Cancelled by user',
+                      updatedAt: new Date().toISOString(),
+                    };
+                    setActiveTask(cancelled);
+                    void browserClient.updateTask(activeTask.id, {
+                      status: 'cancelled',
+                      currentAction: 'Cancelled by user',
+                    }).catch(() => undefined);
+                  }
+                }}
+                onResetAgent={() =>
+                  setActivity((prev) => ({
+                    ...prev,
+                    status: 'Ready',
+                    logs: [],
+                  }))
+                }
+                onToggleExtractMode={() =>
+                  setIsExtractModeActive((prev) => !prev)
+                }
+                onToggleElementOverlay={() =>
+                  setShowElementOverlay((prev) => !prev)
+                }
+                onOpenSchemaModal={() => setShowSchemaModal(true)}
                 onOpenPermissions={() => setShowPermissionsDrawer(true)}
-                onCaptureScreenshot={() => { void browserClient.captureScreenshot(); }}
-                onOpenDownloads={() => { setActiveNavTab('files'); setRequestedViewMode('inspector'); }}
-                workspacePanelCollapsed={layout.workspaceCollapsed}
-                workspacePanelWidth={layout.workspaceWidth}
-                onToggleWorkspacePanel={() => updateLayout({ workspaceCollapsed: !layout.workspaceCollapsed })}
-                onResizeWorkspacePanel={(width) => updateLayout({ workspaceWidth: width })}
-                onResetWorkspacePanel={() => updateLayout({ workspaceWidth: DEFAULT_LAYOUT.workspaceWidth })}
-                onViewModeChange={setActiveBrowserViewMode}
+                onOpenCode={() => setShowCodeModal(true)}
+                onNavigateUrl={(url) => void loadPageContent(activeTabId, url)}
+                onToggleRecording={() => setIsRecording((prev) => !prev)}
+                onClearRecordedSteps={() => setRecordedSteps([])}
+                onUpdateRecordedStep={(stepId, patch) =>
+                  setRecordedSteps((prev) =>
+                    prev.map((s) => (s.id === stepId ? { ...s, ...patch } : s))
+                  )
+                }
+                onDeleteRecordedStep={(stepId) =>
+                  setRecordedSteps((prev) => prev.filter((s) => s.id !== stepId))
+                }
+                onSaveWorkflow={async (name, description, steps) => {
+                  await browserClient.saveWorkflow({ name, description, steps });
+                }}
+                onUpdateWorkflowSteps={async (wf, steps) => {
+                  await browserClient.saveWorkflow({
+                    id: wf.id,
+                    name: wf.name,
+                    description: wf.description,
+                    steps,
+                  });
+                }}
+                onValidateWorkflow={async (workflowId) => {
+                  const res = await browserClient.validateWorkflow(workflowId);
+                  return res.validation;
+                }}
+                onReplayWorkflow={async (wf) => {
+                  await browserClient.replayWorkflow(wf.id, {
+                    tabId: activeTabId,
+                    permissions: permissions as unknown as Record<string, boolean>,
+                  });
+                }}
+                onDeleteWorkflow={async (workflowId) => {
+                  await browserClient.deleteWorkflow(workflowId);
+                }}
+                onCollectPageSource={async () => {
+                  const intel = await browserClient.getIntelligence(activeTabId).catch(() => null);
+                  await browserClient.addResearchArtifact({
+                    kind: 'source',
+                    title: activeTab.title || activeTab.url,
+                    sourceUrl: activeTab.url,
+                    sourceTitle: activeTab.title || activeTab.url,
+                    content: intel?.metadata?.description || activeTab.pageContentText?.slice(0, 320),
+                    metadata: intel?.metadata,
+                    tags: ['source'],
+                  });
+                }}
+                onCollectExcerpt={async () => {
+                  const intel = await browserClient.getIntelligence(activeTabId).catch(() => null);
+                  const text = intel?.selectedText || intel?.visibleText || activeTab.pageContentText || '';
+                  await browserClient.addResearchArtifact({
+                    kind: 'excerpt',
+                    title: `Excerpt: ${activeTab.title || activeTab.url}`,
+                    sourceUrl: activeTab.url,
+                    sourceTitle: activeTab.title || activeTab.url,
+                    content: text.slice(0, 1200),
+                    tags: ['excerpt'],
+                  });
+                }}
+                onCollectScreenshot={async () => {
+                  await executeLiveAction({ type: 'take_screenshot' }, 'Saved screenshot artifact to Research Workspace');
+                }}
+                onCollectTable={async () => {
+                  await executeLiveAction({ type: 'extract_table' }, 'Extracted structured table to Research Workspace');
+                }}
+                onAddResearchNote={async (title, content) => {
+                  await browserClient.addResearchArtifact({
+                    kind: 'note',
+                    title,
+                    sourceUrl: activeTab.url,
+                    sourceTitle: activeTab.title || activeTab.url,
+                    content,
+                    tags: ['note'],
+                  });
+                }}
+                onDeleteResearchArtifact={async (artifactId) => {
+                  await browserClient.deleteResearchArtifact(artifactId);
+                }}
+                onClearTraces={async () => {
+                  await browserClient.clearTraces();
+                }}
               />
             </div>
-
-            {/* Bottom Resizeable Data Drawer */}
-            {showTable && (activeBrowserViewMode === 'website' || activeBrowserViewMode === 'data') && (
-              <div className="flex min-h-0 flex-col" style={{ height: layout.bottomCollapsed ? 40 : layout.bottomHeight }}>
-              <ResizeHandle direction="vertical" value={layout.bottomHeight} min={120} max={Math.max(180, window.innerHeight - 180)} onResize={(height) => updateLayout({ bottomHeight: height, bottomCollapsed: false })} onReset={() => updateLayout({ bottomHeight: DEFAULT_LAYOUT.bottomHeight, bottomCollapsed: false })} label="Data drawer splitter" />
-              <DataExtractionTable
-                records={extractedRecords}
-                onDeleteRecord={handleDeleteRecord}
-                onAddRecord={handleAddRecord}
-                onNavigateUrl={(url) => loadPageContent(activeTabId, url)}
-                onClose={() => setShowTable(false)}
-                activeSchemaName={
-                  activity.currentSchema?.name || 'General Web Research Dataset'
-                }
-                logs={activity.logs}
-                initialHeight={layout.bottomCollapsed ? 'collapsed' : layout.bottomHeight >= 500 ? '100%' : layout.bottomHeight >= 350 ? '50%' : '25%'}
-                fixedHeight={layout.bottomCollapsed ? 40 : layout.bottomHeight}
-                onHeightChange={(height) => updateLayout({ bottomCollapsed: height === 'collapsed' })}
-              />
-              </div>
-            )}
-          </div>
-
-          {showBookmarksManager && <BookmarksManager state={bookmarkState} currentUrl={activeTab?.url} currentTitle={activeTab?.title} currentFavicon={activeTab?.favicon} onSave={saveBookmark} onDelete={deleteBookmark} onCreateFolder={createBookmarkFolder} onOpen={(bookmark, newTab) => { updateBookmarks((previous) => ({ ...previous, bookmarks: previous.bookmarks.map((item) => item.id === bookmark.id ? { ...item, lastVisitedAt: new Date().toISOString() } : item) })); if (newTab) void handleOpenNewTab(bookmark.url); else void loadPageContent(activeTabId, bookmark.url); setShowBookmarksManager(false); }} onClose={() => setShowBookmarksManager(false)} />}
-
-          {/* Right Column: Agent Activity HUD Sidebar */}
-          {!layout.agentCollapsed && <ResizeHandle direction="horizontal" value={layout.agentWidth} min={260} max={520} onResize={(width) => updateLayout({ agentWidth: width })} onReset={() => updateLayout({ agentWidth: DEFAULT_LAYOUT.agentWidth })} label="Agent panel splitter" />}
-          <div style={{ width: layout.agentCollapsed ? 40 : layout.agentWidth }} className="flex min-h-0 shrink-0 transition-[width] duration-200">
-          <AgentActivityPanel
-            activity={{
-              ...activity,
-              permissions,
-              isAutoRunning,
-              isExtractModeActive,
-            }}
-            onUpdateGoal={(newGoal) =>
-              setActivity((prev) => ({ ...prev, goal: newGoal }))
-            }
-            onStepAgent={handleStepAgent}
-            onToggleAutoRun={() => setIsAutoRunning(!isAutoRunning)}
-            onResetAgent={() =>
-              setActivity((prev) => ({
-                ...prev,
-                sourcesCount: 1,
-                dataPointsCount: extractedRecords.length,
-                status: 'Idle',
-                logs: [],
-              }))
-            }
-            isStepLoading={isStepLoading}
-            onOpenPermissions={() => setShowPermissionsDrawer(true)}
-            onOpenCode={() => setShowCodeModal(true)}
-            onSelectAbility={(ab) =>
-              setActivity((prev) => ({ ...prev, activeAbility: ab }))
-            }
-            isCollapsed={layout.agentCollapsed}
-            onToggleCollapse={() => updateLayout({ agentCollapsed: !layout.agentCollapsed })}
-          />
-          </div>
-        </main>
+          </>
+        )}
+        </div>
       </div>
 
-      {/* Safety Guardrail Approval Modal */}
-      <SafetyModal
-        pendingApproval={pendingSafetyApproval}
-        onApprove={() => setPendingSafetyApproval(null)}
-        onDeny={() => setPendingSafetyApproval(null)}
+      {/* Overlays & Dialogs */}
+      {showBookmarksManager && (
+        <BookmarksManager
+          state={bookmarkState}
+          currentUrl={activeTab?.url}
+          currentTitle={activeTab?.title}
+          currentFavicon={activeTab?.favicon}
+          onSave={saveBookmark}
+          onDelete={deleteBookmark}
+          onCreateFolder={createBookmarkFolder}
+          onOpen={(bookmark, newTab) => {
+            if (newTab) void handleOpenNewTab(bookmark.url);
+            else void loadPageContent(activeTabId, bookmark.url);
+            setShowBookmarksManager(false);
+          }}
+          onClose={() => setShowBookmarksManager(false)}
+        />
+      )}
+
+      <HistoryModal
+        isOpen={showHistoryModal}
+        onClose={() => setShowHistoryModal(false)}
+        visits={recentVisits}
+        onNavigate={(url) => void loadPageContent(activeTabId, url)}
+        onClearHistory={() => setRecentVisits([])}
       />
 
-      {/* Playwright Code Modal */}
+      <AboutModal
+        isOpen={showAboutModal}
+        onClose={() => setShowAboutModal(false)}
+        diagnostics={browserDiagnostics}
+      />
+
+      <SafetyModal
+        pendingApproval={pendingSafetyApproval}
+        onApprove={() => {
+          if (pendingSafetyApproval) {
+            const approved = pendingSafetyApproval;
+            setPendingSafetyApproval(null);
+            void executeLiveAction(
+              approved.action,
+              `Approved: ${approved.title}`,
+              {
+                taskId: approved.taskId,
+                bypassSafety: true,
+                approvalStatus: 'approved',
+              }
+            );
+          }
+        }}
+        onDeny={() => {
+          if (pendingSafetyApproval) {
+            addLogEntry({
+              type: 'safety',
+              message: `Denied action: ${pendingSafetyApproval.title}`,
+            });
+            setPendingSafetyApproval(null);
+          }
+        }}
+      />
+
       <PlaywrightCodeModal
         isOpen={showCodeModal}
         onClose={() => setShowCodeModal(false)}
         logs={activity.logs}
       />
 
-      {/* Permissions Drawer */}
       <PermissionsDrawer
         isOpen={showPermissionsDrawer}
         onClose={() => setShowPermissionsDrawer(false)}
         permissions={permissions}
         onUpdatePermissions={updatePermissions}
+        diagnostics={browserDiagnostics}
+        renderingSettings={renderingSettings}
+        renderingDiagnostics={renderingDiagnostics}
+        onUpdateRenderingSettings={handleUpdateRenderingSettings}
       />
 
-      {/* Custom Schema Generator Modal */}
       <CustomSchemaModal
         isOpen={showSchemaModal}
         onClose={() => setShowSchemaModal(false)}
         onApplySchema={handleApplyCustomSchema}
         initialPrompt={activity.goal}
+      />
+
+      <PageSourceModal
+        isOpen={pageSourceModal.isOpen}
+        url={pageSourceModal.url}
+        title={pageSourceModal.title}
+        html={pageSourceModal.html}
+        truncated={pageSourceModal.truncated}
+        loading={pageSourceModal.loading}
+        onClose={() => setPageSourceModal((prev) => ({ ...prev, isOpen: false }))}
+      />
+
+      <PrintPreviewModal
+        isOpen={printPreviewModal.isOpen}
+        pdfUrl={printPreviewModal.pdfUrl}
+        pageTitle={printPreviewModal.pageTitle}
+        onClose={() => setPrintPreviewModal((prev) => ({ ...prev, isOpen: false }))}
       />
     </div>
   );

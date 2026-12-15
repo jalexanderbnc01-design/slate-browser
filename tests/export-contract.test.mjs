@@ -17,4 +17,14 @@ test('export contains the local Playwright runtime and stream implementations', 
   ]);
   assert.match(runtime, /launchPersistentContext/);
   assert.match(stream, /Page\.startScreencast/);
+  assert.match(stream, /high_quality/);
+  assert.match(stream, /lossless/);
+  assert.match(stream, /getDiagnostics/);
+});
+
+test('server exposes rendering settings and live diagnostics endpoints', async () => {
+  const server = await read('server.ts');
+  assert.match(server, /\/api\/browser\/rendering\/settings/);
+  assert.match(server, /\/api\/browser\/rendering\/diagnostics/);
+  assert.match(server, /browser\.rendering\.diagnostics/);
 });

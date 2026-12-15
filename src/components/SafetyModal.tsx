@@ -1,6 +1,6 @@
 import React from 'react';
-import { ShieldAlert, AlertOctagon, CheckCircle2, XCircle, ExternalLink, ShieldCheck } from 'lucide-react';
-import { PendingSafetyApproval } from '../types';
+import { AlertTriangle, CheckCircle2, XCircle } from 'lucide-react';
+import type { PendingSafetyApproval } from '../types';
 
 interface SafetyModalProps {
   pendingApproval: PendingSafetyApproval | null;
@@ -16,74 +16,80 @@ export const SafetyModal: React.FC<SafetyModalProps> = ({
   if (!pendingApproval) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border-2 border-rose-500/80 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl animate-in fade-in zoom-in-95">
-        {/* Header Alert */}
-        <div className="flex items-start space-x-3">
-          <div className="w-10 h-10 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center shrink-0 border border-rose-500/40">
-            <AlertOctagon className="w-6 h-6 animate-pulse" />
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[4px] flex items-center justify-center p-4">
+      <div className="bg-[#222427]/95 backdrop-blur-[18px] border border-white/[0.09] rounded-[14px] max-w-md w-full p-5 space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.12)] text-[#ECEDEF]">
+        <div className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-[9px] bg-[#17191C] border border-white/[0.09] text-[#FF8A24] flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-[10px] font-bold tracking-widest uppercase text-rose-400 bg-rose-950 px-2 py-0.5 rounded border border-rose-800">
-              SAFETY GUARDRAIL APPROVAL REQUIRED
-            </span>
-            <h3 className="text-base font-bold text-slate-100 mt-1">
+            <div className="text-[12px] font-medium text-[#FF8A24]">
+              Approval required
+            </div>
+            <h3 className="text-[14px] font-semibold text-[#ECEDEF] mt-0.5">
               {pendingApproval.title}
             </h3>
           </div>
         </div>
 
-        {/* Action Details */}
-        <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2 text-xs">
-          <p className="text-slate-300 leading-relaxed">
+        <div className="bg-[#17191C] border border-white/[0.09] rounded-[9px] p-3.5 space-y-2 text-[12.5px]">
+          <p className="text-[#ECEDEF] leading-relaxed">
             {pendingApproval.description}
           </p>
 
-          <div className="pt-2 border-t border-slate-800/80 font-mono text-[11px] space-y-1 text-slate-400">
+          <div className="pt-2 border-t border-white/[0.09] space-y-1 text-[#96999F]">
             <div>
-              <span className="text-slate-500">Target Action:</span>{' '}
-              <span className="text-cyan-300 font-bold">{pendingApproval.action.type.toUpperCase()}</span>
+              <span>Action: </span>
+              <span className="text-[#ECEDEF] font-medium">
+                {pendingApproval.action.type}
+              </span>
             </div>
             {pendingApproval.action.selector && (
-              <div>
-                <span className="text-slate-500">Selector:</span>{' '}
-                <span className="text-amber-300">{pendingApproval.action.selector}</span>
+              <div className="truncate">
+                <span>Target: </span>
+                <span className="font-mono text-[#ECEDEF]">
+                  {pendingApproval.action.selector}
+                </span>
               </div>
             )}
             {pendingApproval.action.text && (
-              <div>
-                <span className="text-slate-500">Text Payload:</span>{' '}
-                <span className="text-slate-200">{pendingApproval.action.text}</span>
+              <div className="truncate">
+                <span>Input: </span>
+                <span className="text-[#ECEDEF]">
+                  {pendingApproval.action.text}
+                </span>
               </div>
             )}
             <div>
-              <span className="text-slate-500">Risk Assessment:</span>{' '}
-              <span className="text-rose-400 font-bold uppercase">{pendingApproval.riskLevel} IMPACT</span>
+              <span>Impact level: </span>
+              <span className="text-[#FF8A24] capitalize font-medium">
+                {pendingApproval.riskLevel}
+              </span>
             </div>
           </div>
         </div>
 
-        {/* Safety Note */}
-        <p className="text-[11px] text-slate-400 italic">
-          * As configured in Slate Browser permissions, high-impact tasks (purchases, application submissions, data deletion) strictly require human operator confirmation.
+        <p className="text-[12px] text-[#96999F]">
+          High-impact browser actions require your confirmation before execution.
         </p>
 
-        {/* Action Buttons */}
-        <div className="flex items-center space-x-3 pt-2">
+        <div className="flex items-center gap-2.5 pt-1">
           <button
+            type="button"
             onClick={() => onDeny(pendingApproval.id)}
-            className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs py-2.5 rounded-xl border border-slate-700 transition flex items-center justify-center space-x-1"
+            className="flex-1 h-9 rounded-[8px] bg-[#292B2F] hover:bg-[#35383C] border border-white/[0.09] text-[#ECEDEF] font-medium text-[13px] flex items-center justify-center gap-1.5"
           >
-            <XCircle className="w-4 h-4 text-rose-400" />
-            <span>Deny & Cancel</span>
+            <XCircle className="w-4 h-4 text-[#96999F]" />
+            <span>Deny</span>
           </button>
 
           <button
+            type="button"
             onClick={() => onApprove(pendingApproval.id)}
-            className="flex-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-xs py-2.5 rounded-xl shadow-lg transition flex items-center justify-center space-x-1"
+            className="flex-1 h-9 rounded-[8px] bg-[#FF8A24] text-[#111214] font-medium text-[13px] hover:opacity-90 flex items-center justify-center gap-1.5"
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>Approve & Execute</span>
+            <span>Approve & execute</span>
           </button>
         </div>
       </div>

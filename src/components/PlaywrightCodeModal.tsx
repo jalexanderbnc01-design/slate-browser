@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { Code2, Copy, Check, Download, X, Terminal } from 'lucide-react';
-import { AgentLogEntry } from '../types';
+import { Code2, Copy, Check, Download, X } from 'lucide-react';
+import type { AgentLogEntry } from '../types';
 
 interface PlaywrightCodeModalProps {
   isOpen: boolean;
@@ -17,14 +17,13 @@ export const PlaywrightCodeModal: React.FC<PlaywrightCodeModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Generate complete Playwright TypeScript script based on user prompt architecture
   const actionHistoryCode = logs
     .filter((l) => l.action)
     .map((l) => {
       const act = l.action!;
-      if (act.type === 'goto') return `  await executeAction(page, { type: "goto", url: "${act.url}" });`;
-      if (act.type === 'click') return `  await executeAction(page, { type: "click", selector: "${act.selector || '#element'}" });`;
-      if (act.type === 'type') return `  await executeAction(page, { type: "type", selector: "${act.selector || '#element'}", text: "${act.text || ''}" });`;
+      if (act.type === 'goto') return `  await executeAction(page, { type: "goto", url: ${JSON.stringify(act.url)} });`;
+      if (act.type === 'click') return `  await executeAction(page, { type: "click", selector: ${JSON.stringify(act.selector || '#element')} });`;
+      if (act.type === 'type') return `  await executeAction(page, { type: "type", selector: ${JSON.stringify(act.selector || '#element')}, text: ${JSON.stringify(act.text || '')} });`;
       if (act.type === 'scroll') return `  await executeAction(page, { type: "scroll", amount: ${act.amount || 300} });`;
       if (act.type === 'back') return `  await executeAction(page, { type: "back" });`;
       return `  // Executed ${act.type}`;
@@ -45,19 +44,15 @@ async function executeAction(page: Page, action: BrowserAction) {
     case "goto":
       await page.goto(action.url, { waitUntil: "domcontentloaded" });
       break;
-
     case "click":
       await page.locator(action.selector).click();
       break;
-
     case "type":
       await page.locator(action.selector).fill(action.text);
       break;
-
     case "scroll":
       await page.mouse.wheel(0, action.amount);
       break;
-
     case "back":
       await page.goBack();
       break;
@@ -73,30 +68,21 @@ async function getBrowserState(page: Page) {
 }
 
 async function main() {
-  const browser = await chromium.launch({
-    headless: false,
-  });
-
+  const browser = await chromium.launch({ headless: false });
   const page = await browser.newPage();
 
-  console.log("Starting Slate Browser Agent sequence...");
-
-  // --- Recorded Agent Action Loop Steps ---
-${actionHistoryCode || '  await page.goto("https://columbus-architecture.org");\n  console.log(await getBrowserState(page));'}
+${actionHistoryCode || '  await page.goto("https://www.google.com");\n  console.log(await getBrowserState(page));'}
 
   console.log("Current Page State:", await getBrowserState(page));
-  
-  // Keep browser open for inspection
-  // await browser.close();
 }
 
 main().catch(console.error);
 `;
 
   const copyCode = () => {
-    navigator.clipboard.writeText(fullPlaywrightScript);
+    void navigator.clipboard?.writeText(fullPlaywrightScript);
     setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    window.setTimeout(() => setCopied(false), 2000);
   };
 
   const downloadScript = () => {
@@ -104,58 +90,58 @@ main().catch(console.error);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `osiris_browser_agent_${Date.now()}.ts`;
+    a.download = `slate_automation_${Date.now()}.ts`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full p-6 space-y-4 shadow-2xl flex flex-col max-h-[85vh]">
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-          <div className="flex items-center space-x-2">
-            <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-400 flex items-center justify-center border border-indigo-500/30">
-              <Code2 className="w-4 h-4" />
-            </div>
+    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[4px] flex items-center justify-center p-4">
+      <div className="bg-[#222427]/95 backdrop-blur-[18px] border border-white/[0.09] rounded-[14px] max-w-3xl w-full p-5 space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.12)] flex flex-col max-h-[85vh] text-[#ECEDEF]">
+        <div className="flex items-center justify-between border-b border-white/[0.09] pb-3">
+          <div className="flex items-center gap-2.5">
+            <Code2 className="w-4 h-4 text-[#FF8A24]" />
             <div>
-              <h3 className="text-sm font-bold text-slate-100">
-                Generated Playwright TypeScript Script
+              <h3 className="text-[14px] font-semibold">
+                Browser Automation Script
               </h3>
-              <p className="text-xs text-slate-400">
-                Executable Node.js / Playwright code corresponding to Slate Agent steps
+              <p className="text-[12px] text-[#96999F]">
+                Executable Playwright TypeScript exported from recorded AI steps
               </p>
             </div>
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={copyCode}
-              className="flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition"
+              className="flex items-center gap-1.5 h-8 px-3 rounded-[7px] text-[12.5px] bg-[#292B2F] hover:bg-[#35383C] border border-white/[0.09]"
             >
-              {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-              <span>{copied ? 'Copied' : 'Copy TS Code'}</span>
+              {copied ? <Check className="w-3.5 h-3.5 text-[#FF8A24]" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
 
             <button
+              type="button"
               onClick={downloadScript}
-              className="flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition shadow-sm"
+              className="flex items-center gap-1.5 h-8 px-3 rounded-[7px] text-[12.5px] font-medium bg-[#FF8A24] text-[#111214] hover:opacity-90"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Download .ts</span>
             </button>
 
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded-lg"
+              aria-label="Close automation script"
+              className="p-1.5 text-[#96999F] hover:text-[#ECEDEF] hover:bg-[#35383C] rounded-[6px]"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Code Box */}
-        <div className="flex-1 bg-slate-950 border border-slate-800 rounded-xl p-4 overflow-y-auto font-mono text-xs text-slate-300">
+        <div className="flex-1 bg-[#17191C] border border-white/[0.09] rounded-[9px] p-4 overflow-y-auto font-mono text-[12.5px] text-[#ECEDEF] slate-scrollbar">
           <pre>
             <code>{fullPlaywrightScript}</code>
           </pre>

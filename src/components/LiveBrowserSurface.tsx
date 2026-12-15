@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Monitor, Radio, WifiOff } from 'lucide-react';
-import type { PageElement } from '../types';
-import type { AiCursorState, CursorPosition } from '../types';
+import { Radio, WifiOff } from 'lucide-react';
+import type { AiCursorState, ContextMenuInspection, CursorPosition, MouseInputOptions, PageElement } from '../types';
 import type { BrowserConnection, LiveBrowserFrame, OsirisBrowserClient } from '../services/browserSession';
 import { AiCursorOverlay } from './AiCursorOverlay';
+import { BrowserContextMenu, type ContextMenuActionId } from './BrowserContextMenu';
 
 interface LiveBrowserSurfaceProps {
   client: OsirisBrowserClient;
@@ -18,6 +18,13 @@ interface LiveBrowserSurfaceProps {
   cursorClicking?: boolean;
   showCursorTarget?: boolean;
   showCursorLabels?: boolean;
+  zoom?: number;
+  tabKey?: string;
+  slateEvidenceConnected?: boolean;
+  inspectedHighlight?: { x: number; y: number; width: number; height: number; label?: string } | null;
+  onContextMenuOpen?: () => void;
+  onContextAction?: (actionId: ContextMenuActionId, context: ContextMenuInspection) => void;
+  onUserInterrupt?: (reason: string) => void;
 }
 
 interface DrawRect {
@@ -42,57 +49,95 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
   cursorClicking = false,
   showCursorTarget = true,
   showCursorLabels = true,
+  zoom = 100,
+  tabKey,
+  slateEvidenceConnected = false,
+  inspectedHighlight = null,
+  onContextMenuOpen,
+  onContextAction,
+  onUserInterrupt,
 }) => {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const drawRectRef = useRef<DrawRect | null>(null);
-  const pendingFrameRef = useRef<{ bitmap: ImageBitmap; sourceWidth: number; sourceHeight: number } | null>(null);
+  const pendingFrameRef = useRef<{
+    bitmap: ImageBitmap;
+    sourceWidth: number;
+    sourceHeight: number;
+    format?: 'jpeg' | 'png';
+    quality?: number;
+    effectiveQuality?: number;
+  } | null>(null);
   const animationRef = useRef<number | null>(null);
   const moveFrameRef = useRef<number | null>(null);
-  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
-  const [frameSource, setFrameSource] = useState<'cdp' | 'screenshot' | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number; options?: MouseInputOptions } | null>(null);
+  const lastDownRef = useRef<{ time: number; x: number; y: number; button: number; count: number }>({
+    time: 0,
+    x: 0,
+    y: 0,
+    button: -1,
+    count: 0,
+  });
+  const contextReqIdRef = useRef(0);
   const [displayRect, setDisplayRect] = useState<DrawRect | null>(null);
-  // The remote page is rendered into a canvas, so its native scrollbar is not
-  // part of the host DOM. Keep a visual, non-interactive thumb in sync with
-  // wheel input without introducing another scroll container.
   const [scrollProgress, setScrollProgress] = useState(0);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    context: ContextMenuInspection;
+  } | null>(null);
+
+  useEffect(() => {
+    setContextMenu(null);
+  }, [tabKey]);
 
   useEffect(() => {
     const root = rootRef.current;
     const canvas = canvasRef.current;
     if (!root || !canvas) return;
 
+    const frameHistory: number[] = [];
     const draw = () => {
       animationRef.current = null;
       const pending = pendingFrameRef.current;
       if (!pending) return;
       pendingFrameRef.current = null;
-      const { bitmap, sourceWidth, sourceHeight } = pending;
+      const { bitmap, sourceWidth, sourceHeight, format, quality, effectiveQuality } = pending;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const width = Math.max(1, root.clientWidth);
       const height = Math.max(1, root.clientHeight);
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
+
+      const targetCanvasWidth = Math.round(width * dpr);
+      const targetCanvasHeight = Math.round(height * dpr);
+      if (canvas.width !== targetCanvasWidth || canvas.height !== targetCanvasHeight) {
+        canvas.width = targetCanvasWidth;
+        canvas.height = targetCanvasHeight;
+      }
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
+
       const context = canvas.getContext('2d', { alpha: false });
       if (!context) {
         bitmap.close();
         return;
       }
+
+      context.imageSmoothingEnabled = true;
+      context.imageSmoothingQuality = 'high';
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      context.fillStyle = '#02050a';
-      context.fillRect(0, 0, width, height);
-      // Pointer coordinates are in the remote page's CSS viewport space.  A
-      // screencast bitmap can be device-pixel sized (and is also capped by
-      // CDP's maxWidth/maxHeight), so never use bitmap dimensions as the
-      // input coordinate space.
+
+      // Proportional contain scaling: fills 100% edge-to-edge under Auto Viewport Resolution
+      // and prevents horizontal/vertical cropping under Manual Resolution or window resize transitions.
       const scale = Math.min(width / sourceWidth, height / sourceHeight);
       const drawWidth = sourceWidth * scale;
       const drawHeight = sourceHeight * scale;
       const x = (width - drawWidth) / 2;
       const y = (height - drawHeight) / 2;
+
+      context.fillStyle = '#111214';
+      context.fillRect(0, 0, width, height);
       context.drawImage(bitmap, x, y, drawWidth, drawHeight);
+
       const nextRect = { x, y, width: drawWidth, height: drawHeight, sourceWidth, sourceHeight };
       drawRectRef.current = nextRect;
       setDisplayRect((current) => current
@@ -104,17 +149,48 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
         && current.sourceHeight === nextRect.sourceHeight
         ? current
         : nextRect);
+
+      // Track client render frame rate
+      const now = Date.now();
+      frameHistory.push(now);
+      while (frameHistory.length > 0 && now - frameHistory[0] > 1000) {
+        frameHistory.shift();
+      }
+
+      client.recordClientRenderStats({
+        viewportWidth: sourceWidth,
+        viewportHeight: sourceHeight,
+        frameWidth: bitmap.width,
+        frameHeight: bitmap.height,
+        displayWidth: Math.round(drawWidth),
+        displayHeight: Math.round(drawHeight),
+        canvasWidth: targetCanvasWidth,
+        canvasHeight: targetCanvasHeight,
+        devicePixelRatio: dpr,
+        scalingRatio: Number(scale.toFixed(3)),
+        measuredFps: frameHistory.length,
+        format: format || 'jpeg',
+        quality: quality || 92,
+        effectiveQuality: effectiveQuality ?? quality ?? 92,
+      });
+
       bitmap.close();
     };
 
     const onFrame = (event: Event) => {
       const detail = (event as CustomEvent<LiveBrowserFrame>).detail;
-      setFrameSource((current) => current === detail.metadata.source ? current : detail.metadata.source);
       void createImageBitmap(detail.blob).then((bitmap) => {
         pendingFrameRef.current?.bitmap.close();
         const sourceWidth = detail.metadata.width > 0 ? detail.metadata.width : bitmap.width;
         const sourceHeight = detail.metadata.height > 0 ? detail.metadata.height : bitmap.height;
-        pendingFrameRef.current = { bitmap, sourceWidth, sourceHeight };
+        pendingFrameRef.current = {
+          bitmap,
+          sourceWidth,
+          sourceHeight,
+          format: detail.metadata.format,
+          quality: detail.metadata.quality,
+          effectiveQuality: detail.metadata.effectiveQuality,
+        };
         if (animationRef.current === null) animationRef.current = requestAnimationFrame(draw);
       }).catch(() => undefined);
     };
@@ -132,17 +208,24 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
     const root = rootRef.current;
     if (!root) return;
     let timer: number | null = null;
+    const syncViewport = () => {
+      const factor = Math.max(0.5, Math.min(2, zoom / 100));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.max(320, Math.round(root.clientWidth / factor));
+      const h = Math.max(240, Math.round(root.clientHeight / factor));
+      client.setViewport(w, h, dpr);
+    };
     const observer = new ResizeObserver(() => {
       if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => client.setViewport(root.clientWidth, root.clientHeight), 150);
+      timer = window.setTimeout(syncViewport, 50);
     });
     observer.observe(root);
-    client.setViewport(root.clientWidth, root.clientHeight);
+    syncViewport();
     return () => {
       observer.disconnect();
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [client]);
+  }, [client, zoom, connection]);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -167,18 +250,29 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
     const bounds = root.getBoundingClientRect();
     const localX = clientX - bounds.left;
     const localY = clientY - bounds.top;
-    if (localX < draw.x || localY < draw.y || localX > draw.x + draw.width || localY > draw.y + draw.height) return null;
+    if (localX < draw.x - 0.5 || localY < draw.y - 0.5 || localX > draw.x + draw.width + 0.5 || localY > draw.y + draw.height + 0.5) return null;
+    const clampedX = Math.max(draw.x, Math.min(draw.x + draw.width, localX));
+    const clampedY = Math.max(draw.y, Math.min(draw.y + draw.height, localY));
     return {
-      x: ((localX - draw.x) / draw.width) * draw.sourceWidth,
-      y: ((localY - draw.y) / draw.height) * draw.sourceHeight,
+      x: ((clampedX - draw.x) / draw.width) * draw.sourceWidth,
+      y: ((clampedY - draw.y) / draw.height) * draw.sourceHeight,
     };
   };
 
   const flushPointerMove = () => {
     moveFrameRef.current = null;
-    const point = lastPointerRef.current;
-    if (point) client.sendPointer('move', point.x, point.y);
+    const pointer = lastPointerRef.current;
+    if (pointer) client.sendPointer('move', pointer.x, pointer.y, 0, pointer.options);
   };
+
+  const extractMouseOptions = (event: React.PointerEvent<HTMLDivElement>, clickCount = 1): MouseInputOptions => ({
+    altKey: event.altKey,
+    ctrlKey: event.ctrlKey,
+    metaKey: event.metaKey,
+    shiftKey: event.shiftKey,
+    clickCount,
+    buttons: event.buttons,
+  });
 
   const overlayElements = displayRect
     ? elements.filter((element) => {
@@ -202,13 +296,13 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
 
   const activeElement = elements.find((element) => element.id === activeTargetId);
   const activeBox = activeElement?.bounding ? mapBounds(activeElement.bounding) : null;
-  // BrowserContainer supplies cursor positions in this surface's displayed
-  // CSS coordinate space (the same space used by its target boxes). Do not
-  // project them a second time through the remote viewport; doing so makes
-  // the visible cursor drift away from the button under it. Remote page
-  // coordinates are used only for the actual pointer events above.
   const mappedCursorPosition = activeBox
     ? { x: activeBox.left + activeBox.width / 2, y: activeBox.top + activeBox.height / 2 }
+    : displayRect
+    ? {
+        x: displayRect.x + (cursorPosition.x / (displayRect.sourceWidth || 1440)) * displayRect.width,
+        y: displayRect.y + (cursorPosition.y / (displayRect.sourceHeight || 900)) * displayRect.height,
+      }
     : cursorPosition;
   const cursorTargetBox = activeBox && showCursorTarget
     ? { x: activeBox.left, y: activeBox.top, width: activeBox.width, height: activeBox.height, label: activeElement?.label || activeElement?.tag }
@@ -217,47 +311,160 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
   return (
     <div
       ref={rootRef}
-      className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#02050a] outline-none cursor-default touch-none overscroll-contain"
+      className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#111214] outline-none cursor-default touch-none overscroll-contain"
       style={{ touchAction: 'none', overscrollBehavior: 'contain' }}
       tabIndex={0}
       role="application"
-      aria-label="Live Chromium browser surface"
+      aria-label="Browser viewport"
       onPointerMove={(event) => {
         const point = mapPoint(event.clientX, event.clientY);
         if (!point) return;
-        lastPointerRef.current = point;
+        lastPointerRef.current = {
+          x: point.x,
+          y: point.y,
+          options: extractMouseOptions(event),
+        };
         if (moveFrameRef.current === null) moveFrameRef.current = requestAnimationFrame(flushPointerMove);
       }}
       onPointerDown={(event) => {
+        if (contextMenu) setContextMenu(null);
+        if (cursorVisible && onUserInterrupt) {
+          onUserInterrupt(
+            event.button === 2
+              ? 'User right-clicked inside the live viewport'
+              : 'User clicked inside the live viewport'
+          );
+        }
         const point = mapPoint(event.clientX, event.clientY);
         if (!point) return;
+        if (moveFrameRef.current !== null) {
+          cancelAnimationFrame(moveFrameRef.current);
+          moveFrameRef.current = null;
+        }
+        const now = Date.now();
+        const prev = lastDownRef.current;
+        const isMultiClick =
+          prev.button === event.button &&
+          now - prev.time <= 450 &&
+          Math.abs(prev.x - event.clientX) <= 6 &&
+          Math.abs(prev.y - event.clientY) <= 6;
+        const clickCount = isMultiClick ? (prev.count % 3) + 1 : 1;
+        lastDownRef.current = {
+          time: now,
+          x: event.clientX,
+          y: event.clientY,
+          button: event.button,
+          count: clickCount,
+        };
+        lastPointerRef.current = {
+          x: point.x,
+          y: point.y,
+          options: extractMouseOptions(event, clickCount),
+        };
         event.currentTarget.focus();
-        event.currentTarget.setPointerCapture(event.pointerId);
-        client.sendPointer('down', point.x, point.y, event.button);
+        if (event.button !== 2) {
+          try {
+            event.currentTarget.setPointerCapture(event.pointerId);
+          } catch {
+            // ignore synthetic events
+          }
+        }
+        client.sendPointer(
+          'down',
+          point.x,
+          point.y,
+          event.button,
+          extractMouseOptions(event, clickCount),
+        );
       }}
       onPointerUp={(event) => {
         const point = mapPoint(event.clientX, event.clientY);
-        if (point) client.sendPointer('up', point.x, point.y, event.button);
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+        if (moveFrameRef.current !== null) {
+          cancelAnimationFrame(moveFrameRef.current);
+          moveFrameRef.current = null;
+        }
+        const clickCount = lastDownRef.current.button === event.button ? lastDownRef.current.count : 1;
+        if (point) {
+          client.sendPointer(
+            'up',
+            point.x,
+            point.y,
+            event.button,
+            extractMouseOptions(event, clickCount),
+          );
+        }
+        try {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }
+        } catch {
+          // ignore synthetic events
+        }
       }}
       onPointerCancel={(event) => {
         const point = mapPoint(event.clientX, event.clientY);
-        if (point) client.sendPointer('up', point.x, point.y, event.button);
+        if (point) client.sendPointer('up', point.x, point.y, event.button, extractMouseOptions(event));
       }}
-      onContextMenu={(event) => event.preventDefault()}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (cursorVisible && onUserInterrupt) {
+          onUserInterrupt('User right-clicked inside the live viewport');
+        }
+        const rootBounds = event.currentTarget.getBoundingClientRect();
+        const isKeyboardMenu = event.clientX === 0 && event.clientY === 0;
+        const anchorClientX = isKeyboardMenu
+          ? rootBounds.left + rootBounds.width / 2
+          : event.clientX;
+        const anchorClientY = isKeyboardMenu
+          ? rootBounds.top + rootBounds.height / 2
+          : event.clientY;
+        const point = mapPoint(anchorClientX, anchorClientY) || lastPointerRef.current;
+        if (!point) return;
+
+        const reqId = ++contextReqIdRef.current;
+        onContextMenuOpen?.();
+        void client.inspectContextMenu(point.x, point.y).then((inspection) => {
+          if (reqId !== contextReqIdRef.current || !inspection) return;
+          if (inspection.customMenuHandled) {
+            setContextMenu(null);
+            return;
+          }
+          setContextMenu({
+            x: anchorClientX,
+            y: anchorClientY,
+            context: inspection,
+          });
+        }).catch(() => undefined);
+      }}
       onWheel={(event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (contextMenu) setContextMenu(null);
+        if (cursorVisible && onUserInterrupt) {
+          onUserInterrupt('User scrolled the live viewport');
+        }
         setScrollProgress((current) => Math.max(0, Math.min(1, current + event.deltaY / 5000)));
         client.sendWheel(event.deltaX, event.deltaY);
       }}
       onKeyDown={(event) => {
+        if (event.key === 'Escape' && contextMenu) {
+          event.preventDefault();
+          setContextMenu(null);
+          return;
+        }
+        if (cursorVisible && onUserInterrupt) {
+          onUserInterrupt('User pressed a key on the live viewport');
+        }
         if (event.key === 'Tab' || event.key === ' ' || event.key.startsWith('Arrow') || event.key.length === 1 || ['Enter', 'Escape', 'Backspace', 'Delete', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) {
           event.preventDefault();
         }
         client.sendKey(event.nativeEvent);
       }}
       onPaste={(event) => {
+        if (cursorVisible && onUserInterrupt) {
+          onUserInterrupt('User pasted text into the live viewport');
+        }
         event.preventDefault();
         client.sendText(event.clipboardData.getData('text/plain'));
       }}
@@ -265,10 +472,10 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
       <canvas ref={canvasRef} className="block h-full w-full" />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute right-1 top-1 bottom-1 z-30 w-1 rounded-full bg-slate-950/45"
+        className="pointer-events-none absolute right-1 top-1 bottom-1 z-20 w-1 rounded-full bg-[#222427]/70"
       >
         <div
-          className="absolute left-0 right-0 rounded-full bg-cyan-300/75 shadow-[0_0_8px_rgba(103,232,249,.65)]"
+          className="absolute left-0 right-0 rounded-full bg-[#96999F]/50"
           style={{ height: '22%', top: `${scrollProgress * 78}%` }}
         />
       </div>
@@ -279,6 +486,7 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
         isVisible={cursorVisible}
         activeActionText={showCursorLabels ? activeActionText : undefined}
         isClicking={cursorClicking}
+        onInterrupt={onUserInterrupt ? () => onUserInterrupt('User clicked Stop AI button') : undefined}
       />
       <div className="pointer-events-none absolute inset-0" aria-hidden="true">
         {overlayElements.map((element) => {
@@ -288,29 +496,58 @@ export const LiveBrowserSurface: React.FC<LiveBrowserSurfaceProps> = ({
           return (
             <div
               key={`${element.id}-${element.selector}`}
-              className={`absolute border ${active ? 'border-fuchsia-300 bg-fuchsia-400/10 shadow-[0_0_18px_rgba(232,121,249,.75)]' : 'border-cyan-300/75 bg-cyan-400/5'}`}
+              className={`absolute border rounded-[4px] ${active ? 'border-[#FF8A24] bg-[#FF8A24]/15' : 'border-[#FF8A24]/65 bg-[#FF8A24]/5'}`}
               style={box}
             >
-              <span className={`absolute -top-5 left-0 max-w-48 truncate rounded px-1.5 py-0.5 text-[8px] font-mono ${active ? 'bg-fuchsia-500 text-white' : 'bg-cyan-950/95 text-cyan-200'}`}>
+              <span className={`absolute -top-5 left-0 max-w-48 truncate rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium ${active ? 'bg-[#FF8A24] text-[#111214]' : 'bg-[#222427]/95 border border-white/[0.09] text-[#ECEDEF]'}`}>
                 {active && activeActionText ? activeActionText : `#${element.id} ${element.label || element.tag}`}
               </span>
-              {active && <span className="absolute left-1/2 top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-fuchsia-400 shadow-[0_0_12px_white]" />}
             </div>
           );
         })}
+        {inspectedHighlight && (() => {
+          const box = mapBounds(inspectedHighlight);
+          if (!box || box.width <= 0 || box.height <= 0) return null;
+          return (
+            <div
+              className="absolute border-2 border-[#FF8A24] bg-[#FF8A24]/15 rounded-[4px]"
+              style={box}
+            >
+              <span className="absolute -top-5 left-0 max-w-60 truncate rounded-[4px] bg-[#FF8A24] px-1.5 py-0.5 text-[10px] font-mono font-semibold text-[#111214]">
+                {inspectedHighlight.label || 'Inspected element'}
+              </span>
+            </div>
+          );
+        })()}
       </div>
+      {contextMenu && (
+        <BrowserContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          context={contextMenu.context}
+          slateEvidenceConnected={slateEvidenceConnected}
+          onClose={() => setContextMenu(null)}
+          onAction={(actionId, ctx) => {
+            onContextAction?.(actionId, ctx);
+          }}
+        />
+      )}
       {connection !== 'live' && (
-        <div className="absolute inset-0 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs pointer-events-none">
-          <div className="flex items-center gap-2 rounded-xl border border-cyan-500/30 bg-slate-950 px-4 py-2 text-xs font-mono text-cyan-200 shadow-xl">
-            {connection === 'offline' ? <WifiOff className="h-4 w-4 text-red-400" /> : <Radio className="h-4 w-4 animate-pulse text-cyan-400" />}
-            <span>{connection.toUpperCase()} · CHROMIUM SURFACE</span>
+        <div className="absolute inset-0 flex items-center justify-center bg-[#111214]/80 pointer-events-none">
+          <div className="flex items-center gap-2 rounded-[10px] border border-white/[0.09] bg-[#26282C]/80 backdrop-blur-[18px] px-4 py-2 text-[13px] text-[#ECEDEF] shadow-lg">
+            {connection === 'offline' ? <WifiOff className="h-4 w-4 text-rose-400" /> : <Radio className="h-4 w-4 animate-pulse text-[#FF8A24]" />}
+            <span>
+              {connection === 'offline'
+                ? 'Browser engine offline'
+                : connection === 'starting'
+                ? 'Connecting browser session...'
+                : connection === 'reconnecting'
+                ? 'Reconnecting browser session...'
+                : 'Browser session paused'}
+            </span>
           </div>
         </div>
       )}
-      <div className="absolute bottom-2 right-2 flex items-center gap-1.5 rounded-md border border-slate-700/70 bg-slate-950/80 px-2 py-1 text-[9px] font-mono text-slate-300 pointer-events-none">
-        <Monitor className="h-3 w-3 text-cyan-400" />
-        <span>{frameSource ? `${frameSource.toUpperCase()} LIVE` : 'WAITING FOR FRAME'}</span>
-      </div>
     </div>
   );
 };
