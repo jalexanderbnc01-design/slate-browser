@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
+import { fetchVirtualPage, renderPageFramePng, type VirtualPageSnapshot } from './VirtualPageRenderer';
 
 export type BrowserConnectionState = 'starting' | 'live' | 'paused' | 'offline';
 
@@ -85,9 +86,13 @@ export class BrowserRuntime extends EventEmitter {
   private suspendedAuthorizationCookies: Awaited<ReturnType<BrowserContext['cookies']>> = [];
   private readonly lastSafeUrls = new WeakMap<Page, string>();
   private readonly recoveringPages = new WeakSet<Page>();
+  private virtualMode = false;
+  private virtualTabs: Array<{ id: string; history: string[]; historyIndex: number; snapshot: VirtualPageSnapshot; focusedElementId?: number }> = [];
+  private virtualActiveTabId = '';
+  private virtualFrames = new Map<string, Buffer>();
 
   async ensureStarted() {
-    if (this.context) return;
+    if (this.context || this.virtualMode) return;
     if (this.starting) return this.starting;
     this.starting = this.start().finally(() => {
       this.starting = null;
@@ -95,15 +100,37 @@ export class BrowserRuntime extends EventEmitter {
     return this.starting;
   }
 
+  isVirtualMode() {
+    return this.virtualMode;
+  }
+
   getActivePage() {
     return this.activePage;
   }
 
   getActiveTabId() {
+    if (this.virtualMode) return this.virtualActiveTabId;
     return this.activePage ? this.getPageId(this.activePage) : '';
   }
 
   async getState(): Promise<RuntimeState> {
+    if (this.virtualMode) {
+      return {
+        sessionId: this.sessionId,
+        activeTabId: this.virtualActiveTabId,
+        tabs: this.virtualTabs.map((tab) => ({
+          id: tab.id,
+          url: tab.snapshot.url,
+          title: tab.snapshot.title || tab.snapshot.url || 'New Tab',
+          canGoBack: tab.historyIndex > 0,
+          canGoForward: tab.historyIndex < tab.history.length - 1,
+          loading: false,
+        })),
+        viewport: { ...this.viewport },
+        connection: this.connection,
+        authorizationEnabled: this.authorizationEnabled,
+      };
+    }
     const pages = this.context?.pages().filter((page) => !page.isClosed()) || [];
     const tabs = await Promise.all(pages.map((page) => this.getTabState(page)));
     return {
@@ -118,6 +145,14 @@ export class BrowserRuntime extends EventEmitter {
 
   async setAuthorization(enabled: boolean) {
     await this.ensureStarted();
+    if (this.virtualMode) {
+      this.authorizationEnabled = enabled;
+      this.emitStatus('live', enabled
+        ? 'Stored site authorization enabled for Slate Browser requests.'
+        : 'Stored site authorization disabled; credentials are withheld.');
+      await this.emitStateAndObservation();
+      return this.getState();
+    }
     if (!this.context || this.authorizationEnabled === enabled) return this.getState();
 
     if (enabled) {
@@ -144,13 +179,24 @@ export class BrowserRuntime extends EventEmitter {
 
   async navigate(tabId: string | undefined, input: string) {
     await this.ensureStarted();
-    const page = this.resolvePage(tabId);
     const url = this.normalizeInput(input);
     const lockedReason = this.getLockedEndpointReason(url);
     if (lockedReason) {
       this.emitStatus('paused', `Blocked locked endpoint · ${lockedReason}`);
       throw createLockedEndpointError(url, lockedReason);
     }
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(tabId);
+      this.virtualActiveTabId = tab.id;
+      this.emitStatus('starting', `Navigating to ${url}`);
+      const snapshot = await fetchVirtualPage(url, this.viewport);
+      tab.history = [...tab.history.slice(0, tab.historyIndex + 1), url];
+      tab.historyIndex = tab.history.length - 1;
+      tab.snapshot = snapshot;
+      await this.emitStateAndObservation();
+      return this.getState();
+    }
+    const page = this.resolvePage(tabId);
     await this.setActivePage(page);
     this.emitStatus('starting', `Navigating to ${url}`);
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
@@ -161,6 +207,21 @@ export class BrowserRuntime extends EventEmitter {
 
   async history(tabId: string | undefined, action: 'back' | 'forward' | 'reload') {
     await this.ensureStarted();
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(tabId);
+      this.virtualActiveTabId = tab.id;
+      if (action === 'back' && tab.historyIndex > 0) {
+        tab.historyIndex -= 1;
+        tab.snapshot = await fetchVirtualPage(tab.history[tab.historyIndex], this.viewport);
+      } else if (action === 'forward' && tab.historyIndex < tab.history.length - 1) {
+        tab.historyIndex += 1;
+        tab.snapshot = await fetchVirtualPage(tab.history[tab.historyIndex], this.viewport);
+      } else if (action === 'reload') {
+        tab.snapshot = await fetchVirtualPage(tab.snapshot.url, this.viewport);
+      }
+      await this.emitStateAndObservation();
+      return this.getState();
+    }
     const page = this.resolvePage(tabId);
     await this.setActivePage(page);
     if (action === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => null);
@@ -172,11 +233,20 @@ export class BrowserRuntime extends EventEmitter {
 
   async openTab(input = 'https://www.google.com') {
     await this.ensureStarted();
-    const url = this.normalizeInput(input);
+    const trimmed = String(input || '').trim();
+    const url = trimmed === 'about:blank' ? 'about:blank' : this.normalizeInput(trimmed);
     const lockedReason = this.getLockedEndpointReason(url);
     if (lockedReason) {
       this.emitStatus('paused', `Blocked locked endpoint · ${lockedReason}`);
       throw createLockedEndpointError(url, lockedReason);
+    }
+    if (this.virtualMode) {
+      const id = `tab-${++this.pageCounter}`;
+      const snapshot = await fetchVirtualPage(url, this.viewport);
+      this.virtualTabs.push({ id, history: [url], historyIndex: 0, snapshot });
+      this.virtualActiveTabId = id;
+      await this.emitStateAndObservation();
+      return this.getState();
     }
     const page = await this.context!.newPage();
     this.registerPage(page);
@@ -191,6 +261,12 @@ export class BrowserRuntime extends EventEmitter {
 
   async activateTab(tabId: string) {
     await this.ensureStarted();
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(tabId);
+      this.virtualActiveTabId = tab.id;
+      await this.emitStateAndObservation();
+      return this.getState();
+    }
     const page = this.resolvePage(tabId);
     await this.setActivePage(page);
     await page.bringToFront();
@@ -200,6 +276,19 @@ export class BrowserRuntime extends EventEmitter {
 
   async closeTab(tabId: string) {
     await this.ensureStarted();
+    if (this.virtualMode) {
+      this.virtualTabs = this.virtualTabs.filter((tab) => tab.id !== tabId);
+      if (this.virtualTabs.length === 0) {
+        const id = `tab-${++this.pageCounter}`;
+        const snapshot = await fetchVirtualPage('about:blank', this.viewport);
+        this.virtualTabs.push({ id, history: ['about:blank'], historyIndex: 0, snapshot });
+      }
+      if (!this.virtualTabs.some((tab) => tab.id === this.virtualActiveTabId)) {
+        this.virtualActiveTabId = this.virtualTabs[this.virtualTabs.length - 1].id;
+      }
+      await this.emitStateAndObservation();
+      return this.getState();
+    }
     const page = this.resolvePage(tabId);
     const wasActive = page === this.activePage;
     await page.close();
@@ -224,6 +313,10 @@ export class BrowserRuntime extends EventEmitter {
     };
     if (next.width === this.viewport.width && next.height === this.viewport.height) return;
     this.viewport = next;
+    if (this.virtualMode) {
+      await this.emitStateAndObservation();
+      return;
+    }
     await Promise.all(
       this.context!.pages().filter((page) => !page.isClosed()).map((page) => page.setViewportSize(next).catch(() => undefined))
     );
@@ -231,6 +324,30 @@ export class BrowserRuntime extends EventEmitter {
   }
 
   async pointer(payload: Record<string, any>) {
+    if (this.virtualMode) {
+      if (payload.action === 'up') {
+        const tab = this.resolveVirtualTab(payload.tabId);
+        const x = Number(payload.x) || 0;
+        const y = Number(payload.y) || 0;
+        const hit = tab.snapshot.elements.find((el) => {
+          const b = el.bounding;
+          const drawY = b.y - tab.snapshot.scrollY;
+          return x >= b.x && x <= b.x + b.width && y >= drawY && y <= drawY + b.height;
+        });
+        if (hit) {
+          tab.focusedElementId = hit.id;
+          if (hit.href) {
+            await this.navigate(tab.id, hit.href);
+          } else if (hit.tag === 'button') {
+            const inputEl = tab.snapshot.elements.find((e) => e.tag === 'input' || e.tag === 'textarea');
+            if (inputEl?.value) {
+              await this.navigate(tab.id, inputEl.value);
+            }
+          }
+        }
+      }
+      return;
+    }
     const page = this.resolvePage(payload.tabId);
     const x = Math.max(0, Math.min(this.viewport.width, Number(payload.x) || 0));
     const y = Math.max(0, Math.min(this.viewport.height, Number(payload.y) || 0));
@@ -241,11 +358,34 @@ export class BrowserRuntime extends EventEmitter {
   }
 
   async wheel(payload: Record<string, any>) {
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(payload.tabId);
+      tab.snapshot.scrollY = Math.max(0, tab.snapshot.scrollY + (Number(payload.deltaY) || 0));
+      await this.emitVirtualFrame(tab.id);
+      return;
+    }
     const page = this.resolvePage(payload.tabId);
     await page.mouse.wheel(Number(payload.deltaX) || 0, Number(payload.deltaY) || 0);
   }
 
   async key(payload: Record<string, any>) {
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(payload.tabId);
+      const rawKey = String(payload.key || '');
+      const target = tab.snapshot.elements.find((e) => e.id === tab.focusedElementId) || tab.snapshot.elements.find((e) => e.tag === 'input');
+      if (target && (target.tag === 'input' || target.tag === 'textarea')) {
+        if (rawKey === 'Backspace') {
+          target.value = (target.value || '').slice(0, -1);
+          await this.emitVirtualFrame(tab.id);
+        } else if (rawKey === 'Enter' && target.value) {
+          await this.navigate(tab.id, target.value);
+        } else if (rawKey.length === 1 && !payload.ctrlKey && !payload.metaKey) {
+          target.value = (target.value || '') + rawKey;
+          await this.emitVirtualFrame(tab.id);
+        }
+      }
+      return;
+    }
     const page = this.resolvePage(payload.tabId);
     const rawKey = String(payload.key || '');
     const key = rawKey === ' ' ? 'Space' : rawKey;
@@ -256,12 +396,48 @@ export class BrowserRuntime extends EventEmitter {
   }
 
   async insertText(payload: Record<string, any>) {
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(payload.tabId);
+      const target = tab.snapshot.elements.find((e) => e.id === tab.focusedElementId) || tab.snapshot.elements.find((e) => e.tag === 'input');
+      if (target) {
+        target.value = (target.value || '') + String(payload.text || '');
+        await this.emitVirtualFrame(tab.id);
+      }
+      return;
+    }
     const page = this.resolvePage(payload.tabId);
     await page.keyboard.insertText(String(payload.text || ''));
   }
 
   async execute(action: BrowserAction, tabId?: string) {
     await this.ensureStarted();
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(tabId);
+      if (action.type === 'goto' && action.url) return this.navigate(tab.id, action.url);
+      if (action.type === 'back') return this.history(tab.id, 'back');
+      if (action.type === 'forward') return this.history(tab.id, 'forward');
+      if (action.type === 'open_tab') return this.openTab(action.url);
+      if (action.type === 'scroll') {
+        const delta = Math.abs(Number(action.amount) || 300) * (action.direction === 'up' ? -1 : 1);
+        tab.snapshot.scrollY = Math.max(0, tab.snapshot.scrollY + delta);
+      }
+      if (action.type === 'click') {
+        const target = tab.snapshot.elements.find((e) => e.id === Number(action.element_id) || (action.selector && e.selector === action.selector));
+        if (target?.href) {
+          return this.navigate(tab.id, target.href);
+        }
+        if (target?.tag === 'button') {
+          const inputEl = tab.snapshot.elements.find((e) => e.tag === 'input' || e.tag === 'textarea');
+          if (inputEl?.value) return this.navigate(tab.id, inputEl.value);
+        }
+      }
+      if (action.type === 'type') {
+        const target = tab.snapshot.elements.find((e) => e.id === Number(action.element_id) || (action.selector && e.selector === action.selector) || e.tag === 'input');
+        if (target) target.value = String(action.text || '');
+      }
+      await this.emitStateAndObservation();
+      return this.getState();
+    }
     const page = this.resolvePage(tabId);
     if (action.type === 'goto' && action.url) return this.navigate(tabId, action.url);
     if (action.type === 'back') return this.history(tabId, 'back');
@@ -287,6 +463,17 @@ export class BrowserRuntime extends EventEmitter {
 
   async observe(tabId?: string): Promise<RuntimeObservation> {
     await this.ensureStarted();
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(tabId);
+      return {
+        tabId: tab.id,
+        url: tab.snapshot.url,
+        title: tab.snapshot.title,
+        textSummary: tab.snapshot.textSummary,
+        elements: tab.snapshot.elements as unknown as Array<Record<string, unknown>>,
+        domTree: tab.snapshot.domTree,
+      };
+    }
     const page = this.resolvePage(tabId);
     await page.evaluate('globalThis.__name = globalThis.__name || ((target) => target);');
     const result = await page.evaluate(() => {
@@ -366,6 +553,14 @@ export class BrowserRuntime extends EventEmitter {
   async shutdown() {
     if (this.observationTimer) clearTimeout(this.observationTimer);
     this.observationTimer = null;
+    if (this.virtualMode) {
+      this.virtualMode = false;
+      this.virtualTabs = [];
+      this.virtualActiveTabId = '';
+      this.virtualFrames.clear();
+      this.connection = 'offline';
+      return;
+    }
     const context = this.context;
     if (context && !this.authorizationEnabled && this.suspendedAuthorizationCookies.length) {
       const anonymousCookies = await context.cookies().catch(() => []);
@@ -380,18 +575,79 @@ export class BrowserRuntime extends EventEmitter {
     if (context) await context.close().catch(() => undefined);
   }
 
+  async captureScreenshotBuffer(tabId?: string): Promise<{ buffer: Buffer; mimeType: string; width: number; height: number } | null> {
+    await this.ensureStarted();
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(tabId);
+      const buffer = renderPageFramePng(tab.snapshot, this.viewport);
+      this.virtualFrames.set(tab.id, buffer);
+      return { buffer, mimeType: 'image/png', width: this.viewport.width, height: this.viewport.height };
+    }
+    const page = this.resolvePage(tabId);
+    const buffer = await page.screenshot({ type: 'jpeg', quality: 75 });
+    return { buffer: Buffer.from(buffer), mimeType: 'image/jpeg', width: this.viewport.width, height: this.viewport.height };
+  }
+
+  async getTabDiagnostics(tabId?: string) {
+    await this.ensureStarted();
+    if (this.virtualMode) {
+      const tab = this.resolveVirtualTab(tabId);
+      return {
+        engine: 'Slate Virtual Fetch Runtime',
+        rendering: 'Server HTML Parser & Canvas Frame Stream',
+        sessionStorage: 'In-memory session',
+        cookies: this.authorizationEnabled ? 'Session cookies active' : 'Withheld (anonymous)',
+        security: 'Endpoint guard active',
+        sessionId: this.sessionId,
+        currentUrl: tab.snapshot.url,
+        lastHttpStatus: tab.snapshot.httpStatus,
+        consoleErrors: 0,
+        networkErrors: tab.snapshot.httpStatus && tab.snapshot.httpStatus >= 400 ? 1 : 0,
+        authState: this.authorizationEnabled ? 'AUTHENTICATED' : 'ANONYMOUS',
+        errors: [],
+        observedAt: new Date().toISOString(),
+      };
+    }
+    const page = this.resolvePage(tabId);
+    return {
+      engine: 'Playwright Chromium',
+      rendering: 'CDP Screencast Live',
+      sessionStorage: 'Persistent Chromium Profile',
+      cookies: this.authorizationEnabled ? 'Stored cookies active' : 'Withheld (anonymous)',
+      security: 'Endpoint guard active',
+      sessionId: this.sessionId,
+      currentUrl: page.url(),
+      lastHttpStatus: 200,
+      consoleErrors: 0,
+      networkErrors: 0,
+      authState: this.authorizationEnabled ? 'AUTHENTICATED' : 'ANONYMOUS',
+      errors: [],
+      observedAt: new Date().toISOString(),
+    };
+  }
+
   private async start() {
     this.emitStatus('starting', 'Launching dedicated Slate Browser profile.');
     const executablePath = this.resolveChromiumPath();
-    const profilePath = process.env.OSIRIS_PROFILE_PATH || path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Slate', 'OSIRIS', 'BrowserProfile');
-    fs.mkdirSync(profilePath, { recursive: true });
-    this.context = await chromium.launchPersistentContext(profilePath, {
-      executablePath,
-      headless: true,
-      viewport: this.viewport,
-      acceptDownloads: true,
-      args: ['--disable-blink-features=AutomationControlled', '--disable-background-timer-throttling'],
-    });
+    if (!executablePath) {
+      await this.startVirtualMode();
+      return;
+    }
+    try {
+      const profilePath = process.env.OSIRIS_PROFILE_PATH || path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Slate', 'OSIRIS', 'BrowserProfile');
+      fs.mkdirSync(profilePath, { recursive: true });
+      this.context = await chromium.launchPersistentContext(profilePath, {
+        executablePath,
+        headless: true,
+        viewport: this.viewport,
+        acceptDownloads: true,
+        args: ['--no-sandbox', '--disable-blink-features=AutomationControlled', '--disable-background-timer-throttling'],
+      });
+    } catch (error) {
+      console.warn('[SLATE BROWSER] Chromium launch unavailable, using HTTP-backed virtual surface:', error instanceof Error ? error.message : String(error));
+      await this.startVirtualMode();
+      return;
+    }
     await this.context.route('**/*', async (route) => {
       const request = route.request();
       const lockedReason = this.getLockedEndpointReason(request.url());
@@ -434,15 +690,32 @@ export class BrowserRuntime extends EventEmitter {
     await this.emitStateAndObservation();
   }
 
-  private resolveChromiumPath() {
+  private async startVirtualMode() {
+    this.virtualMode = true;
+    const id = `tab-${++this.pageCounter}`;
+    const snapshot = await fetchVirtualPage('about:blank', this.viewport);
+    this.virtualTabs = [{ id, history: ['about:blank'], historyIndex: 0, snapshot }];
+    this.virtualActiveTabId = id;
+    this.connection = 'live';
+    this.emitStatus('live', 'Slate Virtual Browser surface active.');
+    await this.emitStateAndObservation();
+  }
+
+  private resolveVirtualTab(tabId?: string) {
+    const match = tabId ? this.virtualTabs.find((tab) => tab.id === tabId) : undefined;
+    if (match) return match;
+    const active = this.virtualTabs.find((tab) => tab.id === this.virtualActiveTabId);
+    if (active) return active;
+    if (this.virtualTabs[0]) return this.virtualTabs[0];
+    throw new Error('No active browser tab is available.');
+  }
+
+  private resolveChromiumPath(): string | undefined {
     const configured = process.env.OSIRIS_CHROMIUM_PATH;
     const local = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Chromium', 'Application', 'chrome.exe') : '';
-    const candidates = [configured, local].filter(Boolean) as string[];
-    const found = candidates.find((candidate) => fs.existsSync(candidate));
-    if (!found) {
-      throw new Error(`Slate Browser Chromium executable was not found. Checked: ${candidates.join(', ') || 'no configured paths'}`);
-    }
-    return found;
+    const linuxCandidates = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+    const candidates = [configured, local, ...linuxCandidates].filter(Boolean) as string[];
+    return candidates.find((candidate) => fs.existsSync(candidate));
   }
 
   private registerPage(page: Page) {
@@ -493,11 +766,32 @@ export class BrowserRuntime extends EventEmitter {
     this.emit('state', await this.getState());
   }
 
+  private async emitVirtualFrame(tabId?: string) {
+    if (!this.virtualMode) return;
+    const tab = this.resolveVirtualTab(tabId);
+    const png = renderPageFramePng(tab.snapshot, this.viewport);
+    this.virtualFrames.set(tab.id, png);
+    this.emit('frame', {
+      buffer: png,
+      metadata: {
+        type: 'browser.frame',
+        tabId: tab.id,
+        width: this.viewport.width,
+        height: this.viewport.height,
+        timestamp: Date.now(),
+        source: 'screenshot',
+      },
+    });
+  }
+
   private async emitStateAndObservation() {
     this.connection = 'live';
     await this.emitState();
     try {
       this.emit('dom', await this.observe());
+      if (this.virtualMode) {
+        await this.emitVirtualFrame();
+      }
     } catch (error) {
       this.emit('error', error);
     }

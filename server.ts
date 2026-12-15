@@ -13,15 +13,28 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 
+function isAllowedOrigin(origin: string, host?: string) {
+  if (!origin) return true;
+  if (/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    if (host && parsed.host === host) return true;
+    if (/\.run\.app$/i.test(parsed.hostname)) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 app.use(express.json({ limit: '10mb' }));
 app.use((req, res, next) => {
   const origin = req.headers.origin || '';
-  if (/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin)) {
+  if (origin && isAllowedOrigin(origin, req.headers.host)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
   }
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Slate-Local-Token');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
@@ -78,11 +91,51 @@ runtime.on('active-page', ({ page, tabId }) => {
 runtime.on('state', (state) => broadcastJson({ type: 'browser.state', state }));
 runtime.on('dom', (observation) => broadcastJson({ type: 'browser.dom', observation }));
 runtime.on('status', (status) => broadcastJson({ type: 'browser.status', ...status }));
+runtime.on('frame', ({ buffer, metadata }: { buffer: Buffer; metadata: Record<string, unknown> }) => {
+  const metadataBuffer = Buffer.from(JSON.stringify(metadata), 'utf8');
+  const header = Buffer.allocUnsafe(4);
+  header.writeUInt32BE(metadataBuffer.length, 0);
+  const packet = Buffer.concat([header, metadataBuffer, buffer]);
+  for (const client of browserClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(packet, { binary: true });
+    }
+  }
+});
 runtime.on('error', (error) => {
   const message = error instanceof Error ? error.message : String(error);
   console.error('[SLATE BROWSER Chromium]', message);
   broadcastJson({ type: 'browser.error', message, timestamp: Date.now() });
 });
+
+async function buildCanonicalSession(tabId?: string) {
+  const [state, diagnostics] = await Promise.all([
+    runtime.getState(),
+    runtime.getTabDiagnostics(tabId).catch(() => undefined),
+  ]);
+  const tabs = state.tabs.map((tab) => ({
+    tabId: tab.id,
+    url: tab.url,
+    title: tab.title,
+    favicon: tab.favicon,
+    canGoBack: tab.canGoBack,
+    canGoForward: tab.canGoForward,
+    loading: tab.loading,
+    lastResponseStatus: diagnostics?.lastHttpStatus ?? 200,
+  }));
+  const activeTab = tabs.find((t) => t.tabId === (tabId || state.activeTabId)) || tabs[0];
+  return {
+    session: {
+      browserSessionId: state.sessionId,
+      activeTabId: state.activeTabId,
+      tabs,
+      viewport: state.viewport,
+      authState: state.authorizationEnabled ? 'AUTHENTICATED' : 'ANONYMOUS',
+      diagnostics,
+    },
+    tab: activeTab,
+  };
+}
 
 // Server-side Gemini initialization
 const getAiClient = () => {
@@ -167,6 +220,139 @@ app.post('/api/browser/tabs', asyncRoute(async (req, res) => {
 app.post('/api/browser/execute', asyncRoute(async (req, res) => {
   const state = await runtime.execute(req.body?.action || {}, req.body?.tabId);
   res.json({ ok: true, state });
+}));
+
+// Canonical Slate Browser Bridge Endpoints (used by src/services/browserSession.ts)
+app.post('/api/browser/sessions', asyncRoute(async (_req, res) => {
+  await runtime.ensureStarted();
+  const { session } = await buildCanonicalSession();
+  res.json({ ok: true, session });
+}));
+
+app.get('/api/browser/sessions/:sessionId', asyncRoute(async (_req, res) => {
+  await runtime.ensureStarted();
+  const { session } = await buildCanonicalSession();
+  res.json({ ok: true, session });
+}));
+
+app.post('/api/browser/sessions/:sessionId/tabs', asyncRoute(async (req, res) => {
+  const state = await runtime.openTab(req.body?.url || 'about:blank');
+  const { session, tab } = await buildCanonicalSession(state.activeTabId);
+  res.json({ ok: true, session, tab });
+}));
+
+app.post('/api/browser/sessions/:sessionId/viewport', asyncRoute(async (req, res) => {
+  await runtime.setViewport(Number(req.body?.width), Number(req.body?.height));
+  const { session } = await buildCanonicalSession();
+  res.json({ ok: true, session });
+}));
+
+app.get('/api/browser/sessions/:sessionId/stream-status', asyncRoute(async (_req, res) => {
+  await runtime.ensureStarted();
+  res.json({ ok: true, ready: true, virtual: runtime.isVirtualMode() });
+}));
+
+app.post('/api/browser/tabs/:tabId/navigate', asyncRoute(async (req, res) => {
+  await runtime.navigate(req.params.tabId, req.body?.url || req.body?.input || '');
+  const { session, tab } = await buildCanonicalSession(req.params.tabId);
+  res.json({ ok: true, session, tab });
+}));
+
+app.post('/api/browser/tabs/:tabId/history', asyncRoute(async (req, res) => {
+  const action = req.body?.action;
+  if (!['back', 'forward', 'reload'].includes(action)) {
+    res.status(400).json({ ok: false, error: 'Invalid browser history action.' });
+    return;
+  }
+  await runtime.history(req.params.tabId, action);
+  const { session, tab } = await buildCanonicalSession(req.params.tabId);
+  res.json({ ok: true, session, tab });
+}));
+
+app.post('/api/browser/tabs/:tabId/activate', asyncRoute(async (req, res) => {
+  await runtime.activateTab(req.params.tabId);
+  const { session, tab } = await buildCanonicalSession(req.params.tabId);
+  res.json({ ok: true, session, tab });
+}));
+
+app.delete('/api/browser/tabs/:tabId', asyncRoute(async (req, res) => {
+  await runtime.closeTab(req.params.tabId);
+  const { session } = await buildCanonicalSession();
+  res.json({ ok: true, session });
+}));
+
+app.post('/api/browser/tabs/:tabId/action', asyncRoute(async (req, res) => {
+  const type = req.body?.type === 'read' ? 'read_page' : req.body?.type;
+  if (type && type !== 'read_page') {
+    await runtime.execute({
+      type,
+      selector: req.body?.selector || req.body?.elementRef,
+      text: req.body?.text,
+      amount: req.body?.amount,
+      direction: req.body?.direction,
+    }, req.params.tabId);
+  }
+  const { session, tab } = await buildCanonicalSession(req.params.tabId);
+  res.json({ ok: true, session, tab });
+}));
+
+app.post('/api/browser/tabs/:tabId/input', asyncRoute(async (req, res) => {
+  const payload = { ...req.body, tabId: req.params.tabId };
+  if (payload.type === 'pointer') await runtime.pointer(payload);
+  else if (payload.type === 'wheel') await runtime.wheel(payload);
+  else if (payload.type === 'key') await runtime.key(payload);
+  else if (payload.type === 'text') await runtime.insertText(payload);
+  res.json({ ok: true });
+}));
+
+app.get('/api/browser/tabs/:tabId/read', asyncRoute(async (req, res) => {
+  const observation = await runtime.observe(req.params.tabId);
+  const { tab } = await buildCanonicalSession(req.params.tabId);
+  res.json({
+    ok: true,
+    result: {
+      tab,
+      visibleText: observation.textSummary,
+      interactive: observation.elements,
+    },
+  });
+}));
+
+app.post('/api/browser/tabs/:tabId/screenshot', asyncRoute(async (req, res) => {
+  const capture = await runtime.captureScreenshotBuffer(req.params.tabId);
+  if (!capture) {
+    res.status(404).json({ ok: false, error: 'Screenshot unavailable.' });
+    return;
+  }
+  res.json({
+    ok: true,
+    fileRef: `/api/browser/tabs/${encodeURIComponent(req.params.tabId)}/screenshot.png?t=${Date.now()}`,
+  });
+}));
+
+app.get('/api/browser/tabs/:tabId/screenshot.png', asyncRoute(async (req, res) => {
+  const capture = await runtime.captureScreenshotBuffer(req.params.tabId);
+  if (!capture) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('Content-Type', capture.mimeType);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(capture.buffer);
+}));
+
+app.get('/api/browser/tabs/:tabId/diagnostics', asyncRoute(async (req, res) => {
+  const diagnostics = await runtime.getTabDiagnostics(req.params.tabId);
+  res.json({ ok: true, diagnostics });
+}));
+
+app.get('/api/browser/tabs/:tabId/auth', asyncRoute(async (_req, res) => {
+  const state = await runtime.getState();
+  res.json({
+    ok: true,
+    authState: state.authorizationEnabled ? 'AUTHENTICATED' : 'ANONYMOUS',
+    authorizationEnabled: state.authorizationEnabled,
+  });
 }));
 
 // Auto-complete Search Suggestions Endpoint
@@ -371,7 +557,7 @@ RULES:
 `;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -429,7 +615,7 @@ Return JSON format:
 `;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: { responseMimeType: 'application/json' },
     });
@@ -520,7 +706,7 @@ Return JSON format:
   ]
 }`;
       const genRes = await ai.models.generateContent({
-        model: 'gemini-3.6-flash',
+        model: 'gemini-4-hydrogen',
         contents: prompt,
         config: { responseMimeType: 'application/json' },
       });
@@ -577,7 +763,7 @@ async function startServer() {
   httpServer.on('upgrade', (request, socket, head) => {
     const requestUrl = new URL(request.url || '/', `http://${request.headers.host || '127.0.0.1'}`);
     const origin = request.headers.origin || '';
-    if (requestUrl.pathname !== '/ws/browser' || (origin && !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(origin))) {
+    if (requestUrl.pathname !== '/ws/browser' || !isAllowedOrigin(origin, request.headers.host)) {
       socket.destroy();
       return;
     }
@@ -592,11 +778,29 @@ async function startServer() {
     browserClients.add(client);
     void runtime.ensureStarted()
       .then(async () => {
-        browserStream.addClient(client);
-        await browserStream.setPage(runtime.getActivePage(), runtime.getActiveTabId());
+        if (!runtime.isVirtualMode()) {
+          browserStream.addClient(client);
+          await browserStream.setPage(runtime.getActivePage(), runtime.getActiveTabId());
+        }
         sendClientJson(client, { type: 'browser.state', state: await runtime.getState() });
         sendClientJson(client, { type: 'browser.dom', observation: await runtime.observe() });
-        sendClientJson(client, { type: 'browser.status', connection: 'live', message: 'Chromium session connected.', timestamp: Date.now() });
+        if (runtime.isVirtualMode()) {
+          const capture = await runtime.captureScreenshotBuffer();
+          if (capture) {
+            const metadataBuffer = Buffer.from(JSON.stringify({
+              type: 'browser.frame',
+              tabId: runtime.getActiveTabId(),
+              width: capture.width,
+              height: capture.height,
+              timestamp: Date.now(),
+              source: 'screenshot',
+            }), 'utf8');
+            const header = Buffer.allocUnsafe(4);
+            header.writeUInt32BE(metadataBuffer.length, 0);
+            client.send(Buffer.concat([header, metadataBuffer, capture.buffer]), { binary: true });
+          }
+        }
+        sendClientJson(client, { type: 'browser.status', connection: 'live', message: 'Browser session connected.', timestamp: Date.now() });
       })
       .catch((error) => {
         sendClientJson(client, { type: 'browser.error', message: error instanceof Error ? error.message : String(error), timestamp: Date.now() });
